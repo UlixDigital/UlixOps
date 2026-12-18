@@ -1,11 +1,14 @@
 // My account (spec screen 23): profile and the signed-in user's own sessions.
 import {
   AddPasskeyRequest,
+  AVATAR_MAX_BYTES,
+  AVATAR_TYPES,
   PasskeyRegisterOptionsRequest,
   RecordId,
+  sniffAvatarType,
   UpdateAccountRequest,
 } from "@ulixops/shared";
-import { type Request, Router } from "express";
+import express, { type Request, Router } from "express";
 import { audit } from "../audit";
 import type { AuthService } from "../auth/service";
 import type { Db } from "../db";
@@ -37,6 +40,7 @@ export function accountRouter(deps: { db: Db; now: () => Date; auth: AuthService
         name: account.name,
         role: account.role,
         viewTag: account.viewTag,
+        avatarVersion: account.avatarVersion,
       },
       twoFactorEnabled: account.twoFactorEnabled,
       sessions: sessions.map((s) => toSessionSummary(s, sessionId)),
@@ -54,6 +58,69 @@ export function accountRouter(deps: { db: Db; now: () => Date; auth: AuthService
     await db.user.update({ where: { id: user.id }, data: { name: body.data.name || null } });
     await record(req, "account.update", { fields: ["name"] });
     res.json({ ok: true });
+  });
+
+  /**
+   * Profile picture. Raw image bytes in the body; what is stored is decided by sniffing the bytes
+   * (PNG, JPEG or WebP only: nothing that can carry script), never by the declared type.
+   */
+  router.put(
+    "/avatar",
+    express.raw({ type: [...AVATAR_TYPES], limit: AVATAR_MAX_BYTES }),
+    async (req, res) => {
+      const bytes: unknown = req.body;
+      if (!(bytes instanceof Buffer) || bytes.length === 0) {
+        res.status(400).json({ error: "bad_request" });
+        return;
+      }
+      const type = sniffAvatarType(bytes);
+      if (!type || req.headers["content-type"]?.split(";")[0]?.trim() !== type) {
+        res.status(400).json({ error: "bad_request" });
+        return;
+      }
+      const { user } = sessionOf(req);
+      const updated = await db.user.update({
+        where: { id: user.id },
+        data: { avatar: new Uint8Array(bytes), avatarType: type, avatarVersion: { increment: 1 } },
+        select: { avatarVersion: true },
+      });
+      await record(req, "account.avatar.set", { bytes: bytes.length, type });
+      res.json({ ok: true, avatarVersion: updated.avatarVersion });
+    },
+  );
+
+  router.delete("/avatar", async (req, res) => {
+    const { user } = sessionOf(req);
+    const updated = await db.user.update({
+      where: { id: user.id },
+      data: { avatar: null, avatarType: null, avatarVersion: { increment: 1 } },
+      select: { avatarVersion: true },
+    });
+    await record(req, "account.avatar.remove");
+    res.json({ ok: true, avatarVersion: updated.avatarVersion });
+  });
+
+  /** Anyone signed in may see the pictures of people in their own company (404 otherwise). */
+  router.get("/avatar/:id", async (req, res) => {
+    const id = RecordId.safeParse(req.params.id);
+    const person = id.success
+      ? await db.user.findFirst({
+          where: { id: id.data, orgId: sessionOf(req).user.orgId },
+          select: { avatar: true, avatarType: true },
+        })
+      : null;
+    if (!person?.avatar || !person.avatarType) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res
+      .set({
+        "Content-Type": person.avatarType,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=31536000, immutable",
+      })
+      .send(Buffer.from(person.avatar));
   });
 
   router.post("/passkeys/options", async (req, res) => {

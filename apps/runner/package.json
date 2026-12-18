@@ -11,13 +11,16 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "basic-ftp": "^6.2.6",
     "bullmq": "^6.5.0",
     "ioredis": "^6.0.0",
+    "nodemailer": "^10.3.1",
     "ssh2": "^1.17.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
+    "@types/nodemailer": "^8.0.2",
     "@types/ssh2": "^1.15.6",
     "@ulixops/shared": "workspace:*",
     "tsup": "^9.0.0",

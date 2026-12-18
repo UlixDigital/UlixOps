@@ -1,5 +1,6 @@
 export const ROLE_LABELS = {
   SUPER_ADMIN: "Super Admin",
+  OWNER: "Owner",
   ADMIN: "Admin",
   DEVELOPER: "Developer",
   VIEWER: "Viewer",

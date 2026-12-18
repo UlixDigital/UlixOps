@@ -1,13 +1,29 @@
-// Short-lived SSH session reuse for site.files (A183).
+// Short-lived session reuse for site.files (A183/A185).
 // FileZilla feels fast because it keeps one connection open; without a pool every list/read
-// paid a full TCP + auth + SFTP handshake through the job queue.
+// paid a full TCP + auth handshake through the job queue.
 import type { SshTarget } from "@ulixops/shared";
+import { connectFtp } from "./ftp";
 import type { SshConnector, SshSession } from "./ssh";
-import type { Vault } from "./vault";
+import { ScopedVault, type Vault } from "./vault";
 
 const IDLE_MS = 90_000;
 const MAX_SESSIONS = 12;
 const SWEEP_MS = 15_000;
+/**
+ * Upper bound for one pooled op, connect included (A196). Below the API's 120 s wait for
+ * site.files, so the hub never waits on a runner slot that nobody is listening to. A host that
+ * drops the socket mid-op (GoDaddy, 2026-12-04) left ssh2 callbacks pending forever, holding
+ * both runner slots and the per-key chain; the deadline closes the socket and frees both.
+ */
+export const FILES_OP_TIMEOUT_MS = 100_000;
+
+/** The pooled op ran past FILES_OP_TIMEOUT_MS; its socket was closed. Never retried. */
+export class FilesOpTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`The file server stopped responding (gave up after ${Math.round(timeoutMs / 1000)} s)`);
+    this.name = "FilesOpTimeoutError";
+  }
+}
 
 interface Slot {
   session: SshSession;
@@ -16,6 +32,9 @@ interface Slot {
 
 function poolKey(target: SshTarget): string {
   return [
+    // A199: never share an open session across companies, even for identical targets.
+    target.vaultScope ?? "platform",
+    target.protocol ?? "sftp",
     target.host,
     String(target.port),
     target.user,
@@ -35,6 +54,7 @@ export class FilesSessionPool {
     private readonly ssh: SshConnector,
     private readonly vault: Vault,
     private readonly now: () => number = Date.now,
+    private readonly opTimeoutMs: number = FILES_OP_TIMEOUT_MS,
   ) {}
 
   /** Run `use` on a pooled SSH session; connects on miss, keeps the socket for IDLE_MS. */
@@ -58,21 +78,59 @@ export class FilesSessionPool {
       () => undefined,
     );
     try {
-      return await this.runOnSlot(key, target, use);
+      return await this.withDeadline(key, (state) => this.runOnSlot(key, target, use, state));
     } finally {
       release();
     }
+  }
+
+  /** Reject after opTimeoutMs and close the slot's socket so the hung op can't hold it. */
+  private withDeadline<T>(
+    key: string,
+    run: (state: { timedOut: boolean }) => Promise<T>,
+  ): Promise<T> {
+    const state = { timedOut: false };
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        state.timedOut = true;
+        this.drop(key);
+        reject(new FilesOpTimeoutError(this.opTimeoutMs));
+      }, this.opTimeoutMs);
+      run(state).then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
   }
 
   private async runOnSlot<T>(
     key: string,
     target: SshTarget,
     use: (session: SshSession) => Promise<T>,
+    state: { timedOut: boolean },
   ): Promise<T> {
     let slot = this.slots.get(key);
     if (!slot) {
-      const secret = await this.vault.read(target.credentialRef);
-      const session = await this.ssh.connect(target, secret);
+      const secret =
+        target.authMode === "anonymous"
+          ? ""
+          : await new ScopedVault(this.vault, target.vaultScope).read(target.credentialRef);
+      const protocol = target.protocol ?? "sftp";
+      const session =
+        protocol === "ftp" || protocol === "ftps"
+          ? await connectFtp(target, secret)
+          : await this.ssh.connect(target, secret);
+      if (state.timedOut) {
+        // The deadline already answered this job; don't pool a socket nobody will use.
+        session.close();
+        throw new FilesOpTimeoutError(this.opTimeoutMs);
+      }
       this.evictIfFull();
       slot = { session, lastUsed: this.now() };
       this.slots.set(key, slot);

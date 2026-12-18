@@ -15,13 +15,16 @@ export function Select({ className, ...props }: ComponentProps<"select">) {
 }
 
 /** Invite / Admin role picker. Pass `includeSuperAdmin` only for Super Admins changing roles (A172). */
-export function RoleOptions({ includeSuperAdmin = false }: { includeSuperAdmin?: boolean } = {}) {
+export function RoleOptions({
+  includeSuperAdmin = false,
+  includeAdmin = true,
+}: { includeSuperAdmin?: boolean; includeAdmin?: boolean } = {}) {
   return (
     <>
       <option value="VIEWER">Viewer: read-only (all sites)</option>
       <option value="CLIENT_VIEWER">Client Viewer: read-only for one site tag</option>
       <option value="DEVELOPER">Developer: deploys to staging and single sites</option>
-      <option value="ADMIN">Admin: full access</option>
+      {includeAdmin && <option value="ADMIN">Admin: full access</option>}
       {includeSuperAdmin && (
         <option value="SUPER_ADMIN">
           Super Admin: self-approves risky actions (Admin with 2FA only)

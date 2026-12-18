@@ -39,7 +39,7 @@ export function PasskeyLoginButton({ options }: { options: Record<string, unknow
     });
   return (
     <div className="grid gap-2">
-      <BusyOverlay pending={pending} label="Waiting for your passkey…" showPercent={false} />
+      <BusyOverlay pending={pending} label="Waiting for your passkey…" />
       <Button
         type="button"
         variant="outline"
@@ -93,7 +93,7 @@ export function AddPasskeyForm() {
   };
   return (
     <form onSubmit={submit} className="grid gap-3 sm:grid-cols-[1fr_10rem_auto] sm:items-end">
-      <BusyOverlay pending={pending} label="Follow your browser…" showPercent={false} />
+      <BusyOverlay pending={pending} label="Follow your browser…" />
       <div className="grid gap-1.5">
         <Label htmlFor="passkey-name">Name</Label>
         <Input

@@ -43,9 +43,12 @@ describe("alert kinds", () => {
     expect(isActionableKind("uptime.up")).toBe(false);
     expect(isActionableKind("deployment.succeeded")).toBe(false);
     expect(isActionableKind("security.NEW_DEVICE_LOGIN")).toBe(false);
+    expect(isActionableKind("security.ADMIN_ROLE_GRANTED")).toBe(false);
     expect(isActionableKind("report.ready")).toBe(false);
     expect(isActionableKind("approval.self_approved")).toBe(false);
-    expect(isActionableKind("security.ACCOUNT_LOCKED")).toBe(true);
+    expect(isActionableKind("security.ACCOUNT_LOCKED")).toBe(false);
+    expect(isActionableKind("security.TWO_FACTOR_RESET")).toBe(false);
+    expect(isActionableKind("security.HOST_KEY_MISMATCH")).toBe(true);
     expect(isActionableKind("malware.found")).toBe(true);
   });
 

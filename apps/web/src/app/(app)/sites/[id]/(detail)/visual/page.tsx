@@ -1,4 +1,9 @@
-import { isClientViewer, VisualCheckListItem } from "@ulixops/shared";
+import {
+  isClientViewer,
+  VisualCheckListItem,
+  VisualSiteConfigView,
+  canUser,
+} from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { z } from "zod";
@@ -10,6 +15,7 @@ import { apiAuth, requireSession } from "@/lib/auth";
 import { formatUtc, timeAgo } from "@/lib/format";
 import { loadSite } from "@/lib/site";
 import { cn } from "@/lib/utils";
+import { VisualPagesForm } from "./pages-form";
 import { RunVisualButton } from "./run-button";
 
 export const metadata: Metadata = { title: "Visual checks · UlixOps" };
@@ -34,6 +40,13 @@ export default async function SiteVisualPage({
     timeoutMs: 15_000,
   });
 
+  const cfg = await apiGet(
+    `/sites/${id}/environments/${envParam.toLowerCase()}/visual-config`,
+    VisualSiteConfigView,
+    await apiAuth(),
+    { timeoutMs: 15_000 },
+  );
+
   const checks = res.ok ? res.data.checks.filter((c) => c.environment === envParam) : [];
 
   return (
@@ -42,12 +55,23 @@ export default async function SiteVisualPage({
         <div>
           <h2 className="text-base font-semibold">Visual checks</h2>
           <p className="text-sm text-muted-foreground">
-            Before/after screenshots of public pages around deploys and updates for this
-            environment. Diffs alert; they never roll back on their own.
+            Checks every page of this site on desktop and mobile: errors, missing files, overflow
+            and pixel changes against a saved baseline. The first check saves the baseline. Alerts
+            never roll back on their own.
           </p>
         </div>
         <RunVisualButton siteId={id} kind={envParam} />
       </div>
+
+      {cfg.ok ? (
+        <VisualPagesForm
+          key={JSON.stringify(cfg.data)}
+          siteId={id}
+          kind={envParam}
+          config={cfg.data}
+          canEdit={canUser(user, "settings.manage")}
+        />
+      ) : null}
 
       {!res.ok ? (
         <Notice tone="error">Visual checks couldn&apos;t be loaded.</Notice>
@@ -72,7 +96,7 @@ export default async function SiteVisualPage({
                   <td className="px-4 py-2" title={formatUtc(c.startedAt)}>
                     <Link
                       href={`/monitoring/visual/${c.id}`}
-                      className="font-medium text-primary hover:underline"
+                      className="font-medium text-link hover:underline"
                     >
                       {timeAgo(c.startedAt)}
                     </Link>
@@ -83,12 +107,21 @@ export default async function SiteVisualPage({
                   <td
                     className={cn(
                       "px-4 py-2 font-medium",
-                      c.status === "CHANGED" && "text-amber-700 dark:text-amber-400",
-                      c.status === "FAILED" && "text-destructive",
-                      c.status === "CLEAN" && "text-emerald-700 dark:text-emerald-400",
+                      c.status === "CHANGED" && "text-warning",
+                      (c.status === "FAILED" || c.status === "BROKEN") && "text-destructive",
+                      c.status === "CLEAN" && "text-success",
                     )}
                   >
-                    {c.status}
+                    {c.status === "PENDING" || c.status === "CAPTURING_AFTER"
+                      ? "RUNNING"
+                      : c.status}
+                    {c.pageCount > 0 ? (
+                      <span className="ml-1 text-xs font-normal text-muted-foreground">
+                        ({c.pageCount} pages
+                        {c.brokenPages ? `, ${c.brokenPages} broken` : ""}
+                        {c.changedPages ? `, ${c.changedPages} changed` : ""})
+                      </span>
+                    ) : null}
                   </td>
                   <td className="max-w-sm truncate px-4 py-2 text-muted-foreground">{c.summary}</td>
                 </tr>

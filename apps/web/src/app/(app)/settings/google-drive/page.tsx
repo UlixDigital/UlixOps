@@ -1,6 +1,7 @@
 // Settings → Google Drive (A145, A146): the OAuth client, the backup key and "Sign in with
 // Google". Secrets go in, sealed, through the approval flow; nothing secret is ever shown.
-import { ApiKeyStatus, can, FullBackupOverview } from "@ulixops/shared";
+import { widthPct } from "@/lib/pct-class";
+import { ApiKeyStatus, FullBackupOverview, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ActionForm } from "@/components/action-form";
@@ -15,12 +16,14 @@ import { formatUtc } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { ApiKeyCard } from "../credentials/api-key-card";
 import { signInWithGoogleAction } from "./actions";
+import { CompanyDrivePanel } from "./company-drive-panel";
 
 export const metadata: Metadata = { title: "Google Drive · UlixOps" };
 
 export default async function GoogleDrivePage() {
-  const { user } = await requireSession();
-  if (!can(user.role, "secrets.manage")) return <NoAccess role={user.role} what="Google Drive" />;
+  const { user, org } = await requireSession();
+  if (!org.isPlatform) return <CompanyDrivePanel />;
+  if (!canUser(user, "secrets.manage")) return <NoAccess role={user.role} what="Google Drive" />;
   const auth = await apiAuth();
   const keyStatus = (name: string) =>
     apiGet(`/credentials/api-keys/${name}`, ApiKeyStatus, auth, { timeoutMs: 15_000 }).then(
@@ -84,8 +87,8 @@ export default async function GoogleDrivePage() {
                       className={cn(
                         "h-full rounded-full",
                         quota > 90 ? "bg-destructive" : "bg-primary",
+                        widthPct(quota),
                       )}
-                      style={{ width: `${quota}%` }}
                     />
                   </div>
                 </div>

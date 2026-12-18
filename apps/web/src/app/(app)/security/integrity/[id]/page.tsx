@@ -1,9 +1,9 @@
 // One file integrity check (A144): changed files by component, mark-as-expected, rules.
 import {
-  can,
   INTEGRITY_ISSUE_LABELS,
   IntegrityCheckDetail,
   type IntegrityFindingView,
+  canUser,
 } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -25,6 +25,7 @@ import {
   removeChangeRuleAction,
   startIntegrityCheckAction,
 } from "../actions";
+import { BackLink } from "@/components/back-link";
 
 export const metadata: Metadata = { title: "File integrity check · UlixOps" };
 
@@ -50,8 +51,8 @@ export default async function IntegrityCheckPage({ params }: { params: Promise<{
   const res = await apiGet(`/integrity-checks/${id}`, IntegrityCheckDetail, await apiAuth());
   if (!res.ok) notFound();
   const { check, ignores } = res.data;
-  const canCheck = can(user.role, "sites.refresh");
-  const canManage = can(user.role, "settings.manage");
+  const canCheck = canUser(user, "sites.refresh");
+  const canManage = canUser(user, "settings.manage");
   const real = check.findings.filter((f) => !f.ignored);
   const expected = check.findings.filter((f) => f.ignored);
   const running = check.status === "RUNNING";
@@ -59,12 +60,7 @@ export default async function IntegrityCheckPage({ params }: { params: Promise<{
   return (
     <div className="grid gap-4">
       {running && <LiveRefresh intervalMs={3_000} />}
-      <Link
-        href="/security/integrity"
-        className="text-sm text-muted-foreground hover:text-foreground"
-      >
-        ← File integrity
-      </Link>
+      <BackLink href="/security/integrity">File integrity</BackLink>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="text-xl font-semibold tracking-tight">

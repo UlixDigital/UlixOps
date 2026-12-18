@@ -11,7 +11,7 @@ import {
   ulixopsErrorLogFilePath,
   ulixopsErrorLogPluginPath,
 } from "@ulixops/shared";
-import { muPluginInstalled, readDebugConstants } from "./debuglog";
+import { readDebugConstants } from "./debuglog";
 import { redact } from "./redact";
 import type { SshSession } from "./ssh";
 
@@ -22,14 +22,14 @@ export async function readErrorLog(
   now: () => number = Date.now,
   opts: { trim?: boolean } = {},
 ): Promise<ErrorLogResult> {
-  const debug = await readDebugConstants(session, target.wpPath).catch(() => null);
-  const pluginInstalled = await muPluginInstalled(session, target.wpPath).catch(() => false);
+  // SFTP before WP-CLI: some hosts (SWCP) leave a dead SFTP channel after exec (A187).
+  const sftp = await session.sftp();
   const ulixopsLog = ulixopsErrorLogFilePath(target.wpPath);
   const debugLog = `${target.wpPath.replace(/\/$/, "")}/wp-content/debug.log`;
-
-  const sftp = await session.sftp();
   try {
-    const preferUlixops = pluginInstalled || (await sftp.stat(ulixopsLog));
+    const pluginStat = await sftp.stat(ulixopsErrorLogPluginPath(target.wpPath));
+    const pluginInstalled = Boolean(pluginStat && !pluginStat.isDirectory);
+    const preferUlixops = pluginInstalled || Boolean(await sftp.stat(ulixopsLog));
     const remote = preferUlixops ? ulixopsLog : debugLog;
     const logSource: ErrorLogResult["logSource"] = preferUlixops
       ? "ulixops"
@@ -38,7 +38,8 @@ export async function readErrorLog(
         : "none";
 
     const info = await sftp.stat(remote);
-    if (!info || info.isDirectory)
+    if (!info || info.isDirectory) {
+      const debug = await readDebugConstants(session, target).catch(() => null);
       return {
         debug,
         pluginInstalled,
@@ -49,6 +50,7 @@ export async function readErrorLog(
         truncated: false,
         groups: [],
       };
+    }
 
     let size = info.size;
     // Only trim the UlixOps-managed private log (never touch a host's own debug.log).
@@ -71,6 +73,8 @@ export async function readErrorLog(
       (max, g) => (g.lastAt && (!max || g.lastAt > max) ? g.lastAt : max),
       null,
     );
+    // WP-CLI after SFTP so a dead post-exec channel cannot break the log read.
+    const debug = await readDebugConstants(session, target).catch(() => null);
     return {
       debug,
       pluginInstalled,
@@ -82,7 +86,7 @@ export async function readErrorLog(
       groups,
     };
   } finally {
-    sftp.close();
+    // Do not sftp.end() — channel is cached on the SSH session (A184/A187).
   }
 }
 

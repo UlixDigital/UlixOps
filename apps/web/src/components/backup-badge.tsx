@@ -1,4 +1,5 @@
 // Full backup status badge and progress bar (A145).
+import { widthPct } from "@/lib/pct-class";
 import type { FullBackupView } from "@ulixops/shared";
 import { BACKUP_PHASE, BACKUP_STATUS, formatBytes } from "@/lib/backups";
 import { timeAgo } from "@/lib/format";
@@ -35,8 +36,7 @@ export function BackupProgress({ backup }: { backup: FullBackupView }) {
         className="h-2 overflow-hidden rounded-full bg-muted"
       >
         <div
-          className="h-full rounded-full bg-primary transition-[width] duration-150"
-          style={{ width: `${Math.max(2, percent)}%` }}
+          className={`h-full rounded-full bg-primary transition-[width] duration-150 ${widthPct(Math.max(2, percent))}`}
         />
       </div>
       <p className="text-xs text-muted-foreground">

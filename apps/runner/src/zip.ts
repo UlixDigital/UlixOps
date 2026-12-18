@@ -1,5 +1,6 @@
 // Minimal store-only ZIP writer/reader (no compression, no ZIP64). Avoids a new dependency
 // for quick snapshots (agent decision A67). Enough for plugin folders and a SQL dump.
+import { hasDotDotSegment } from "./path-safety";
 import { inflateRawSync } from "node:zlib";
 
 export type ZipFiles = Map<string, Buffer>;
@@ -15,7 +16,8 @@ export function zipStore(files: ZipFiles): Buffer {
   let offset = 0;
   for (const [rawName, data] of files) {
     const name = rawName.replace(/^\/+/, "").replace(/\\/g, "/");
-    if (!name || name.includes("..") || name.length > 500) throw new Error(`Bad zip path: ${name}`);
+    if (!name || hasDotDotSegment(name) || name.length > 500)
+      throw new Error(`Bad zip path: ${name}`);
     const nameBuf = Buffer.from(name, "utf8");
     const crc = crc32(data);
     const local = Buffer.alloc(30 + nameBuf.length + data.length);
@@ -69,6 +71,9 @@ export function zipStore(files: ZipFiles): Buffer {
   return Buffer.concat([...locals, centralDir, end]);
 }
 
+const MAX_ZIP_ENTRIES = 20_000;
+const MAX_ZIP_BYTES = 512 * 1024 * 1024;
+
 /** Read a store-or-deflate ZIP into path → bytes. Refuses traversal and absolute paths. */
 export function unzipStore(data: Buffer): ZipFiles {
   const end = findEnd(data);
@@ -78,6 +83,8 @@ export function unzipStore(data: Buffer): ZipFiles {
   if (centralOffset + centralSize > data.length) throw new Error("Corrupt ZIP central directory");
   const out: ZipFiles = new Map();
   let pos = centralOffset;
+  let total = 0;
+  if (count > MAX_ZIP_ENTRIES) throw new Error("ZIP has too many entries");
   for (let i = 0; i < count; i++) {
     if (data.readUInt32LE(pos) !== SIG_CENTRAL) throw new Error("Corrupt ZIP central header");
     const method = data.readUInt16LE(pos + 10);
@@ -90,7 +97,10 @@ export function unzipStore(data: Buffer): ZipFiles {
     const name = data.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
     pos += 46 + nameLen + extraLen + commentLen;
     if (!name || name.endsWith("/")) continue;
-    if (name.includes("..") || name.startsWith("/") || name.includes("\\")) {
+    // Declared size first: the inflate below is capped to it, so a ZIP bomb is refused up front.
+    total += uncompSize;
+    if (total > MAX_ZIP_BYTES) throw new Error("ZIP is too large when unpacked");
+    if (hasDotDotSegment(name) || name.startsWith("/") || name.includes("\\")) {
       throw new Error(`Refused zip path: ${name}`);
     }
     if (data.readUInt32LE(localOffset) !== SIG_LOCAL) throw new Error("Corrupt ZIP local header");
@@ -100,7 +110,7 @@ export function unzipStore(data: Buffer): ZipFiles {
     const raw = data.subarray(start, start + compSize);
     let body: Buffer;
     if (method === 0) body = Buffer.from(raw);
-    else if (method === 8) body = inflateRawSync(raw);
+    else if (method === 8) body = inflateRawSync(raw, { maxOutputLength: uncompSize });
     else throw new Error(`Unsupported ZIP method ${method}`);
     if (body.length !== uncompSize) throw new Error("ZIP size mismatch");
     out.set(name, body);

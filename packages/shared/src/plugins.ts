@@ -174,3 +174,26 @@ export const PluginDetail = PluginSummary.extend({
   sites: z.array(SitePluginRow),
 });
 export type PluginDetail = z.infer<typeof PluginDetail>;
+
+/** Super Admin hub delete of registry plugins / versions (A188). */
+export const DeletePluginsRequest = z.object({
+  slugs: z.array(slug).min(1).max(100),
+});
+export type DeletePluginsRequest = z.infer<typeof DeletePluginsRequest>;
+export const DeletePluginsResponse = z.object({
+  deletedPlugins: z.number().int().nonnegative(),
+  deletedVersions: z.number().int().nonnegative(),
+  deletedDeployments: z.number().int().nonnegative(),
+});
+export type DeletePluginsResponse = z.infer<typeof DeletePluginsResponse>;
+
+export const DeletePluginVersionsRequest = z.object({
+  versions: z.array(version).min(1).max(100),
+});
+export type DeletePluginVersionsRequest = z.infer<typeof DeletePluginVersionsRequest>;
+export const DeletePluginVersionsResponse = z.object({
+  deletedVersions: z.number().int().nonnegative(),
+  deletedDeployments: z.number().int().nonnegative(),
+  pluginRemoved: z.boolean(),
+});
+export type DeletePluginVersionsResponse = z.infer<typeof DeletePluginVersionsResponse>;

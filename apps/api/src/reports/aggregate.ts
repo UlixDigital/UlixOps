@@ -8,10 +8,11 @@ import {
   type FixAction,
   formatDurationMs,
   isReportIssueKind,
-  monthLabelUtc,
+  reportRangeLabel,
   type ReportIssue,
   type ReportIssueStatus,
   type ReportSummary,
+  phpSupport,
   uptimePercent,
 } from "@ulixops/shared";
 import { median } from "../alerts/metrics";
@@ -32,7 +33,7 @@ function actionLabel(
   if (fixAction && fixAction in FIX_ACTION_LABELS) {
     return FIX_ACTION_LABELS[fixAction as FixAction];
   }
-  if (status === "AUTO_CLEARED") return "Cleared on its own";
+  if (status === "AUTO_CLEARED") return "Cleared by system";
   if (resolution && resolution in ALERT_RESOLUTION_LABELS) {
     return ALERT_RESOLUTION_LABELS[resolution as AlertResolution];
   }
@@ -60,7 +61,12 @@ export async function aggregateSiteMonth(
           id: true,
           kind: true,
           url: true,
+          wpVersion: true,
+          phpVersion: true,
           sslCertificate: true,
+          inventory: {
+            select: { plugins: true, themes: true, coreUpdateVersion: true },
+          },
         },
       },
     },
@@ -75,6 +81,7 @@ export async function aggregateSiteMonth(
   // Single-site monitoring alerts only — no approvals, deploys, backups, or multi-site digests.
   const alerts = await db.alert.findMany({
     where: {
+      orgId: site.orgId,
       siteIds: { equals: [siteId] },
       actionable: true,
       kind: {
@@ -88,6 +95,7 @@ export async function aggregateSiteMonth(
           "uptime.down",
           "visual.changed",
           "visual.failed",
+          "visual.broken",
         ],
       },
       OR: [
@@ -144,12 +152,9 @@ export async function aggregateSiteMonth(
     const findings = await db.vulnerabilityFinding.findMany({
       where: {
         environmentId: production.id,
-        OR: [
-          { firstSeenAt: { gte: periodStart, lt: periodEnd } },
-          { resolvedAt: { gte: periodStart, lt: periodEnd } },
-          // Still open and seen again during the month (not every historic open vuln).
-          { resolvedAt: null, lastSeenAt: { gte: periodStart, lt: periodEnd } },
-        ],
+        // Open during the month: found before it ended, and not resolved before it started.
+        firstSeenAt: { lt: periodEnd },
+        OR: [{ resolvedAt: null }, { resolvedAt: { gte: periodStart } }],
       },
       include: { vulnerability: { select: { title: true, severity: true } } },
       orderBy: { firstSeenAt: "desc" },
@@ -254,6 +259,7 @@ export async function aggregateSiteMonth(
       db.alert.count({
         where: {
           kind: "php.fatal",
+          orgId: site.orgId,
           siteIds: { equals: [siteId] },
           scope: env.id,
           firstRaisedAt: { gte: periodStart, lt: periodEnd },
@@ -262,6 +268,7 @@ export async function aggregateSiteMonth(
       db.alert.count({
         where: {
           kind: "visual.changed",
+          orgId: site.orgId,
           siteIds: { equals: [siteId] },
           scope: env.id,
           firstRaisedAt: { gte: periodStart, lt: periodEnd },
@@ -270,6 +277,7 @@ export async function aggregateSiteMonth(
       db.alert.count({
         where: {
           kind: "visual.failed",
+          orgId: site.orgId,
           siteIds: { equals: [siteId] },
           scope: env.id,
           firstRaisedAt: { gte: periodStart, lt: periodEnd },
@@ -281,7 +289,7 @@ export async function aggregateSiteMonth(
           checkedAt: { gte: periodStart, lt: periodEnd },
           excluded: false,
         },
-        select: { ok: true },
+        select: { ok: true, checkedAt: true },
       }),
       db.uptimeIncident.findMany({
         where: {
@@ -300,11 +308,22 @@ export async function aggregateSiteMonth(
     }
 
     const failedChecks = uptimeChecks.filter((c) => !c.ok).length;
+    const perDay = new Map<string, { ok: number; all: number }>();
+    for (const c of uptimeChecks) {
+      const day = c.checkedAt.toISOString().slice(0, 10);
+      const slot = perDay.get(day) ?? { ok: 0, all: 0 };
+      slot.all++;
+      if (c.ok) slot.ok++;
+      perDay.set(day, slot);
+    }
+    const uptimeDaily = [...perDay.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, v]) => ({ date, percent: Math.round((v.ok / v.all) * 1000) / 10 }));
 
     let domainExpiresAt: string | null = null;
     try {
       const host = new URL(env.url).hostname.toLowerCase();
-      const regs = await db.domainRegistration.findMany();
+      const regs = await db.domainRegistration.findMany({ where: { orgId: site.orgId } });
       const reg = regs.find(
         (d) => host === d.domain.toLowerCase() || host.endsWith(`.${d.domain.toLowerCase()}`),
       );
@@ -330,6 +349,8 @@ export async function aggregateSiteMonth(
       downtimeMinutes,
       sslExpiresAt: env.sslCertificate?.validTo?.toISOString() ?? null,
       domainExpiresAt,
+      uptimeDaily,
+      ...softwareOf(env),
     };
   }
 
@@ -339,7 +360,7 @@ export async function aggregateSiteMonth(
     siteUrl: site.url,
     periodStart: periodStart.toISOString(),
     periodEnd: periodEnd.toISOString(),
-    label: monthLabelUtc(periodStart),
+    label: reportRangeLabel(periodStart, periodEnd),
     glance: {
       raised: capped.length,
       open: capped.filter((i) => i.status === "open").length,
@@ -351,6 +372,33 @@ export async function aggregateSiteMonth(
     severity,
     issues: capped,
     ops,
+  };
+}
+
+function updateCount(raw: unknown): number {
+  if (!Array.isArray(raw)) return 0;
+  return raw.filter(
+    (item) =>
+      item != null &&
+      typeof item === "object" &&
+      "updateVersion" in item &&
+      (item as { updateVersion: unknown }).updateVersion != null,
+  ).length;
+}
+
+function softwareOf(env: {
+  wpVersion: string | null;
+  phpVersion: string | null;
+  inventory: { plugins: unknown; themes: unknown; coreUpdateVersion: string | null } | null;
+}): Pick<ReportSummary["ops"], "wpVersion" | "phpVersion" | "phpSupport" | "updatesAvailable"> {
+  return {
+    wpVersion: env.wpVersion,
+    phpVersion: env.phpVersion,
+    phpSupport: env.phpVersion ? phpSupport(env.phpVersion).status : null,
+    updatesAvailable:
+      updateCount(env.inventory?.plugins) +
+      updateCount(env.inventory?.themes) +
+      (env.inventory?.coreUpdateVersion ? 1 : 0),
   };
 }
 

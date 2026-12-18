@@ -44,8 +44,10 @@ export async function runHealthCheck(
 
   const urlFailures = urlResults.filter((u) => !u.ok).length;
   const ok = urlFailures === 0 && errorLog.ok;
+  const firstFail = urlResults.find((u) => !u.ok);
   const parts = [
     `${urlResults.length - urlFailures}/${urlResults.length} URLs ok`,
+    ...(firstFail?.detail ? [`${firstFail.url}: ${firstFail.detail}`] : []),
     errorLog.skipped
       ? `error log: ${errorLog.detail}`
       : errorLog.ok
@@ -91,6 +93,18 @@ async function checkUrl(
         durationMs,
         detail: `Slower than ${thresholdMs} ms (${durationMs} ms)`,
         criticalText,
+      };
+    }
+    if (looksLikeCloudflareChallenge(res.status, text)) {
+      return {
+        url,
+        role,
+        ok: false,
+        status: res.status,
+        durationMs,
+        detail:
+          "Cloudflare bot challenge blocked the hub (allowlist UlixOps egress IP 3.19.16.101 on this zone)",
+        criticalText: false,
       };
     }
     if (criticalText) {
@@ -184,6 +198,17 @@ async function checkUrl(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Cloudflare JS/"Just a moment…" interstitial served to datacentre IPs (A151-style). */
+function looksLikeCloudflareChallenge(status: number, body: string): boolean {
+  if (status !== 403 && status !== 503) return false;
+  return (
+    /just a moment\.\.\./i.test(body) ||
+    /cdn-cgi\/challenge-platform/i.test(body) ||
+    /cf-browser-verification/i.test(body) ||
+    /_cf_chl/i.test(body)
+  );
 }
 
 /** Follow redirects, rewriting loopback / :8080 targets to the SSH host (A80). */

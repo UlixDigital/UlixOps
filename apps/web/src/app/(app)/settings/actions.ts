@@ -3,11 +3,13 @@
 // lockout protection); these only turn form fields into requests and show the result.
 import {
   CreateCredentialResponse,
+  CredentialPublicKeyResponse,
   CredentialRef,
   InviteUserResponse,
   IpAllowlistSetting,
   Ok,
   RecordId,
+  restrictablePermissions,
   Role,
   SetupLinkResponse,
   UserDetail,
@@ -16,13 +18,14 @@ import { isValidCidr } from "@ulixops/shared/ip";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import type { ActionState } from "@/components/action-form";
-import { apiSend } from "@/lib/api";
+import { apiGet, apiSend } from "@/lib/api";
 import { apiAuth } from "@/lib/auth";
 import { setFlash } from "@/lib/flash";
 import { errorMessage } from "@/lib/messages";
 
 const ROLE_LABELS = {
   SUPER_ADMIN: "Super Admin",
+  OWNER: "Owner",
   ADMIN: "Admin",
   DEVELOPER: "Developer",
   VIEWER: "Viewer",
@@ -103,6 +106,28 @@ export async function setActiveAction(_prev: ActionState, form: FormData): Promi
   if (!res.ok) return { error: errorMessage(res.error) };
   return done(
     active ? "Access restored" : "Access removed and sessions ended",
+    `/settings/users/${id}`,
+  );
+}
+
+/**
+ * Access controller: the form lists what the person MAY do (checked = allowed). What to block is
+ * worked out here from their role, never from what the browser sent, and the API checks it again.
+ */
+export async function setAccessAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const id = userId(form);
+  if (!id) return { error: errorMessage("not_found") };
+  const auth = await apiAuth();
+  const found = await apiGet(`/users/${id}`, UserDetail, auth);
+  if (!found.ok) return { error: errorMessage(found.error) };
+  const allowed = new Set(form.getAll("allow").filter((v): v is string => typeof v === "string"));
+  const blocked = restrictablePermissions(found.data.user.role).filter((p) => !allowed.has(p));
+  const res = await apiSend("PUT", `/users/${id}/access`, { blocked }, Ok, auth);
+  if (!res.ok) return { error: errorMessage(res.error) };
+  return done(
+    blocked.length === 0
+      ? "Full access for their role restored"
+      : `Access saved: ${blocked.length} permission${blocked.length === 1 ? "" : "s"} blocked`,
     `/settings/users/${id}`,
   );
 }
@@ -207,4 +232,42 @@ export async function createCredentialAction(
   await setFlash(`${res.data.name} created in the vault`);
   revalidatePath("/settings/credentials");
   return { link: res.data.publicKey };
+}
+
+/** Shows the OpenSSH public line again (derived in the runner; private key never leaves the vault). */
+export async function revealCredentialPublicKeyAction(
+  _prev: ActionState,
+  form: FormData,
+): Promise<ActionState> {
+  const name = CredentialRef.safeParse(field(form, "name"));
+  if (!name.success) return { error: "That key name isn't valid." };
+  const res = await apiGet(
+    `/credentials/${encodeURIComponent(name.data)}/public-key`,
+    CredentialPublicKeyResponse,
+    await apiAuth(),
+    { timeoutMs: 20_000 },
+  );
+  if (!res.ok) return { error: errorMessage(res.error) };
+  return { link: res.data.publicKey };
+}
+
+/** Removes an unused SSH key from the vault. Blocked while any site still references it. */
+export async function deleteCredentialAction(
+  _prev: ActionState,
+  form: FormData,
+): Promise<ActionState> {
+  const name = CredentialRef.safeParse(field(form, "name"));
+  if (!name.success) return { error: "That key name isn't valid." };
+  const res = await apiSend(
+    "DELETE",
+    `/credentials/${encodeURIComponent(name.data)}`,
+    undefined,
+    Ok,
+    await apiAuth(),
+    { timeoutMs: 20_000 },
+  );
+  if (!res.ok) return { error: errorMessage(res.error) };
+  await setFlash(`${name.data} removed from the vault`);
+  revalidatePath("/settings/credentials");
+  return {};
 }

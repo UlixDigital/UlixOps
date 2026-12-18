@@ -1,3 +1,4 @@
+import { hasDotDotSegment } from "./path-safety";
 // Minimal ustar pack/unpack for plugin folders over SSH when SFTP is unavailable (A99).
 // Paths up to 255 bytes use the ustar prefix field; GNU LongLink / pax headers are read on unpack (A102).
 const BLOCK = 512;
@@ -82,7 +83,7 @@ function normalizeTarPath(raw: string): string {
     .replace(/^\.\/+/, "")
     .replace(/^\/+/, "")
     .replace(/\\/g, "/");
-  if (!name || name.includes("..") || name.startsWith("/")) return "";
+  if (!name || hasDotDotSegment(name) || name.startsWith("/")) return "";
   return name;
 }
 

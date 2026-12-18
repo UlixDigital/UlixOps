@@ -12,7 +12,7 @@ import { createPrisma } from "../db";
 import type { NotifyInput } from "../notifications/dispatch";
 import type { SecurityAlertEvent } from "../notify";
 import type { RunnerClient } from "../runner/client";
-import { syncDns } from "./service";
+import { clearInsightsCache, syncDns } from "./service";
 
 const SECRET = "s".repeat(64);
 const NOW = new Date(Date.UTC(2026, 10, 1, 9, 0, 0));
@@ -96,6 +96,18 @@ describe.runIf(TEST_DATABASE_URL)("Cloudflare DNS (Postgres)", () => {
           return apply(job.changes);
         case "dns.purge":
           return { ok: true };
+        case "cf.insights":
+          return tokenSet
+            ? {
+                ok: true,
+                insights: {
+                  zoneId: job.zoneId,
+                  metrics: { ok: true, data: { days: [], statuses: [] } },
+                  settings: { ok: false, error: "Cloudflare: denied." },
+                  firewall: { ok: true, data: { byAction: [], recent: [] } },
+                },
+              }
+            : noToken;
         default:
           return {};
       }
@@ -126,7 +138,16 @@ describe.runIf(TEST_DATABASE_URL)("Cloudflare DNS (Postgres)", () => {
   };
   const user = (role: "ADMIN" | "DEVELOPER", email: string) =>
     userWithSession(db, role, { sessionSecret: SECRET, now: NOW, email });
-  const settle = () => new Promise((r) => setTimeout(r, 50));
+  // Background work (rollbacks after approval, alerts) has no completion signal: wait until the
+  // fake Cloudflare has seen no new job for a quiet moment, so a slow machine can't make it flaky.
+  const settle = async () => {
+    const pause = () => new Promise((r) => setTimeout(r, 100));
+    await pause();
+    for (let i = 0, seen = -1; i < 50 && seen !== jobs.length; i++) {
+      seen = jobs.length;
+      await pause();
+    }
+  };
   const www = {
     type: "A",
     name: "www",
@@ -141,6 +162,7 @@ describe.runIf(TEST_DATABASE_URL)("Cloudflare DNS (Postgres)", () => {
     await resetData(ownerUrl);
     notices = [];
     jobs = [];
+    clearInsightsCache();
     tokenSet = true;
     records = [
       rec(1, "A", "shop.example", "141.193.213.10", { proxied: true }),
@@ -156,6 +178,45 @@ describe.runIf(TEST_DATABASE_URL)("Cloudflare DNS (Postgres)", () => {
     await syncDns(deps, { userId: null, ip: null });
     const body = (await as(a.token).get("/dns").expect(200)).body;
     expect(body).toMatchObject({ tokenSet: false, status: { ok: false }, zones: [] });
+  });
+
+  it("matches a site to its zone and serves cached read-only insights (A218)", async () => {
+    const a = await user("ADMIN", "a@example.test");
+    const site = (
+      await as(a.token)
+        .post("/sites", {
+          name: "Shop",
+          host: "OTHER",
+          tags: [],
+          production: {
+            url: "https://www.shop.example",
+            sshHost: "shop.ssh.wpengine.net",
+            sshPort: 22,
+            sshUser: "shop",
+            wpPath: "/sites/shop",
+            credentialRef: "SHOP_KEY",
+          },
+          staging: null,
+        })
+        .expect(201)
+    ).body as { id: string };
+    const none = await as(a.token).get(`/dns/site/${site.id}`).expect(200);
+    expect(none.body.zone).toBeNull();
+    await syncDns(deps, { userId: null, ip: null });
+    const hit = await as(a.token).get(`/dns/site/${site.id}`).expect(200);
+    expect(hit.body).toMatchObject({ tokenSet: true, zone: { id: ZONE, name: "shop.example" } });
+    await as(a.token).get("/dns/site/nope-not-here").expect(404);
+
+    jobs = [];
+    const first = await as(a.token).get(`/dns/zones/${ZONE}/insights`).expect(200);
+    expect(first.body.insights.settings).toMatchObject({ ok: false });
+    await as(a.token).get(`/dns/zones/${ZONE}/insights`).expect(200);
+    expect(jobs.filter((j) => j.type === "cf.insights")).toHaveLength(1);
+    await as(a.token).get(`/dns/zones/${ZONE}/insights?refresh=1`).expect(200);
+    expect(jobs.filter((j) => j.type === "cf.insights")).toHaveLength(2);
+    await as(a.token)
+      .get(`/dns/zones/${"c".repeat(32)}/insights`)
+      .expect(404);
   });
 
   it("snapshots on first sight, then alerts on a change made outside UlixOps", async () => {
@@ -265,6 +326,12 @@ describe.runIf(TEST_DATABASE_URL)("Cloudflare DNS (Postgres)", () => {
     const req = await db.approvalRequest.findFirstOrThrow({ where: { action: "dns.rollback" } });
     await as(a.token).post(`/approvals/${req.id}/approve`).expect(409); // own request
     await as(b.token).post(`/approvals/${req.id}/approve`).expect(200);
+    // The rollback runs in the background after approval: wait for its recorded outcome.
+    for (let i = 0; i < 100; i++) {
+      const row = await db.dnsRollback.findFirst();
+      if (row && row.status !== "PENDING_APPROVAL" && row.status !== "APPROVED") break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     await settle();
 
     expect(records.map((r) => `${r.type} ${r.content}`).sort()).toEqual([

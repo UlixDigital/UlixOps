@@ -1,7 +1,7 @@
 // Notification events, channel prefs, and in-app alert centre contracts (Build Order step 11).
 import { z } from "zod";
 
-/** Events that can be emailed / posted to Slack (spec §6.8). In-app rows are always written. */
+/** Events that can be emailed / turned into a Jira task (spec §6.8). In-app rows are always written. */
 export const NotificationEvent = z.enum([
   "security.NEW_DEVICE_LOGIN",
   "security.ACCOUNT_LOCKED",
@@ -35,6 +35,7 @@ export const NotificationEvent = z.enum([
   "autoupdate.problems",
   "visual.changed",
   "visual.failed",
+  "visual.broken",
   "report.ready",
 ]);
 export type NotificationEvent = z.infer<typeof NotificationEvent>;
@@ -74,6 +75,7 @@ export const NOTIFICATION_EVENT_LABELS: Record<NotificationEvent, string> = {
   "autoupdate.problems": "Scheduled updates rolled back, failed or skipped",
   "visual.changed": "Site pages look different after a deploy or update",
   "visual.failed": "Visual check could not take screenshots",
+  "visual.broken": "A page that looked fine is now broken (visual check)",
   "report.ready": "Monthly client report is ready",
 };
 
@@ -91,7 +93,8 @@ export type NotificationChannelPrefs = z.infer<typeof NotificationChannelPrefs>;
 
 export const NotificationPrefs = z.object({
   email: NotificationChannelPrefs,
-  slack: NotificationChannelPrefs,
+  /** A Jira task is created for events that need action (replaces Slack, A216). */
+  jira: NotificationChannelPrefs,
 });
 export type NotificationPrefs = z.infer<typeof NotificationPrefs>;
 
@@ -103,7 +106,7 @@ export function defaultNotificationPrefs(): NotificationPrefs {
   >;
   return {
     email: { enabled: true, events },
-    slack: { enabled: true, events },
+    jira: { enabled: true, events },
   };
 }
 
@@ -138,16 +141,16 @@ export function mergeNotificationPrefs(raw: unknown): NotificationPrefs {
 
   return {
     email: mergeChannel(defaults.email, obj.email),
-    slack: mergeChannel(defaults.slack, obj.slack),
+    jira: mergeChannel(defaults.jira, obj.jira),
   };
 }
 
 export const NotificationPrefsView = z.object({
   prefs: NotificationPrefs,
-  /** Whether SMTP_URL / SLACK_WEBHOOK_URL are set (never the values). */
+  /** Whether SMTP_URL / the JIRA_* settings are set (never the values). */
   configured: z.object({
     email: z.boolean(),
-    slack: z.boolean(),
+    jira: z.boolean(),
   }),
 });
 export type NotificationPrefsView = z.infer<typeof NotificationPrefsView>;

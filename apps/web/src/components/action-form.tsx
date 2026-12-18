@@ -1,13 +1,16 @@
 "use client";
-import { type ReactNode, useActionState, useId, useRef } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 import { FormPendingOverlay, PendingSubmit } from "@/components/pending-ui";
 import { Button } from "@/components/ui/button";
+import { useKeepValues } from "@/lib/use-keep-values";
 import { cn } from "@/lib/utils";
 
 export interface ActionState {
   error?: string;
   /** A value to show once, e.g. a freshly issued setup link or a new public key. */
   link?: string;
+  /** A plain note after success, e.g. "Created unassigned" (not an error). */
+  notice?: string;
 }
 
 type Action = (prev: ActionState, form: FormData) => Promise<ActionState>;
@@ -30,7 +33,6 @@ export function ActionForm({
   linkNote,
   linkLabel = "Setup link",
   pendingLabel = "Working…",
-  expectedMs,
 }: {
   action: Action;
   children?: ReactNode;
@@ -42,25 +44,29 @@ export function ActionForm({
   linkNote?: string;
   /** Accessible name of the field showing that value. */
   linkLabel?: string;
-  /** Label on the circular progress popup while the action runs. */
+  /** Label on the loading-logo popup while the action runs. */
   pendingLabel?: string;
-  /** Typical duration for the overlay's estimated % (A101). */
-  expectedMs?: number;
 }) {
-  const [state, formAction] = useActionState(action, {});
+  const [state, formAction, formRef] = useKeepValues(action, {});
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   return (
     <form
+      ref={formRef}
       action={formAction}
       className={cn("grid gap-3", className)}
       onSubmit={() => dialog.current?.close()}
     >
-      <FormPendingOverlay label={pendingLabel} expectedMs={expectedMs} />
+      <FormPendingOverlay label={pendingLabel} />
       {children}
       {state.error && (
         <p role="alert" className="text-sm text-destructive">
           {state.error}
+        </p>
+      )}
+      {state.notice && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {state.notice}
         </p>
       )}
       {state.link && <CopyField value={state.link} note={linkNote ?? ""} label={linkLabel} />}
@@ -71,7 +77,12 @@ export function ActionForm({
               type="button"
               variant={variant === "destructive" ? "outline" : variant}
               className={cn(variant === "destructive" && DESTRUCTIVE)}
-              onClick={() => dialog.current?.showModal()}
+              onClick={(event) => {
+                // Check the fields before the dialog hides them: a required field the browser
+                // cannot focus (the dialog makes the page inert) would block with no message.
+                if (event.currentTarget.form && !event.currentTarget.form.reportValidity()) return;
+                dialog.current?.showModal();
+              }}
             >
               {submitLabel}
             </Button>
@@ -121,6 +132,7 @@ export function CopyField({
   note: string;
   label?: string;
 }) {
+  const [copied, setCopied] = useState<"yes" | "no" | null>(null);
   return (
     <div className="grid gap-2 rounded-md border bg-muted/40 p-3">
       <p className="text-sm">{note}</p>
@@ -135,11 +147,21 @@ export function CopyField({
         <Button
           type="button"
           variant="outline"
-          onClick={() => void navigator.clipboard.writeText(value)}
+          onClick={() => {
+            navigator.clipboard.writeText(value).then(
+              () => setCopied("yes"),
+              () => setCopied("no"),
+            );
+          }}
         >
-          Copy
+          {copied === "yes" ? "Copied" : "Copy"}
         </Button>
       </div>
+      {copied === "no" && (
+        <p role="status" className="text-xs text-muted-foreground">
+          Couldn&apos;t copy automatically. Select the text and copy it by hand.
+        </p>
+      )}
     </div>
   );
 }

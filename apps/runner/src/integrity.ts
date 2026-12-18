@@ -12,6 +12,7 @@ import { z } from "zod";
 import { parseJsonArray } from "./inventory";
 import { redact } from "./redact";
 import type { SshSession } from "./ssh";
+import { wpArgvOpts } from "./wp-cli";
 
 const CORE_TIMEOUT_MS = 120_000;
 const PLUGINS_TIMEOUT_MS = 300_000;
@@ -85,8 +86,9 @@ export async function runIntegrityCheck(
 ): Promise<IntegrityJobResult & { hostKeyMismatch: false }> {
   const started = now();
   const clean = (text: string) => redact(text.trim(), [secret], 500);
+  const wpOpts = await wpArgvOpts(session, target);
   const run = (op: "core.verify-checksums" | "plugin.verify-checksums", timeout: number) =>
-    session.exec(toArgv({ op }, { wpPath: target.wpPath }), timeout);
+    session.exec(toArgv({ op }, wpOpts), timeout);
   const notes: string[] = [];
 
   // Core: exit 0 = verifies (extra files still listed as warnings), 1 = differences found.

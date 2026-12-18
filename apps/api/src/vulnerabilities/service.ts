@@ -1,5 +1,6 @@
 // Vulnerability scanning (Phase 2 step 2, A132). The runner fetches the Wordfence feed; this
 // module keeps the records for software we run and matches every environment's last inventory.
+import { PLATFORM_ORG_ID } from "../orgs/platform";
 import {
   InventoryItem,
   type InstalledSoftware,
@@ -18,6 +19,7 @@ import { audit } from "../audit";
 import type { Db } from "../db";
 import type { Prisma } from "../generated/prisma/client";
 import type { SecurityNotifier } from "../notify";
+import { platformOrgId } from "../orgs/platform";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
 
 export const VULN_FEED_STATUS_KEY = "vuln.feed";
@@ -93,18 +95,42 @@ export function installedFrom(inv: {
 }
 
 /** Every distinct piece of software installed on an active site's environment. */
+/**
+ * A company's own inventories can only add this many distinct items to the feed query. Plugin
+ * names come from the company's sites, so without a cap one company could fill the whole query
+ * and push out Ulix's software (A230).
+ */
+const MAX_WANTED_PER_COMPANY = 500;
+
 export async function wantedSoftware(db: Db) {
   const inventories = await db.siteInventory.findMany({
     where: { environment: { site: { archived: false } } },
-    select: { wpVersion: true, plugins: true, themes: true },
+    select: {
+      wpVersion: true,
+      plugins: true,
+      themes: true,
+      environment: { select: { orgId: true } },
+    },
+    orderBy: { environment: { orgId: "asc" } },
   });
   const seen = new Map<string, { type: InstalledSoftware["type"]; slug: string }>();
-  for (const inv of inventories)
-    for (const item of installedFrom(inv))
-      seen.set(softwareKey(item.type, item.slug), {
-        type: item.type,
-        slug: item.slug.toLowerCase(),
-      });
+  const added = new Map<string, number>();
+  // Ulix Digital's own software always goes first.
+  const sorted = [...inventories].sort(
+    (a, b) =>
+      Number(b.environment.orgId === PLATFORM_ORG_ID) -
+      Number(a.environment.orgId === PLATFORM_ORG_ID),
+  );
+  for (const inv of sorted) {
+    const orgId = inv.environment.orgId;
+    for (const item of installedFrom(inv)) {
+      const key = softwareKey(item.type, item.slug);
+      if (seen.has(key)) continue;
+      if (orgId !== PLATFORM_ORG_ID && (added.get(orgId) ?? 0) >= MAX_WANTED_PER_COMPANY) continue;
+      seen.set(key, { type: item.type, slug: item.slug.toLowerCase() });
+      added.set(orgId, (added.get(orgId) ?? 0) + 1);
+    }
+  }
   return [...seen.values()].slice(0, MAX_WANTED_SOFTWARE);
 }
 
@@ -134,6 +160,8 @@ async function storeRecords(db: Db, records: VulnRecord[], at: Date): Promise<vo
 }
 
 export interface NewFinding {
+  /** The site's company: alerts and audit rows never mix companies (A199). */
+  orgId: string;
   siteId: string;
   siteName: string;
   environment: "PRODUCTION" | "STAGING";
@@ -156,10 +184,18 @@ export async function rematchEnvironment(
 ): Promise<NewFinding[]> {
   const env = await db.siteEnvironment.findUnique({
     where: { id: environmentId },
-    include: { inventory: true, site: { select: { id: true, name: true, archived: true } } },
+    include: {
+      inventory: true,
+      site: { select: { id: true, name: true, archived: true, orgId: true, platform: true } },
+    },
   });
   if (!env) return [];
-  const installed = env.inventory && !env.site.archived ? installedFrom(env.inventory) : [];
+  // A custom (non-WordPress) site has no plugins or themes to match, whatever an old inventory
+  // says: its findings all resolve (A231).
+  const installed =
+    env.inventory && !env.site.archived && env.site.platform !== "CUSTOM"
+      ? installedFrom(env.inventory)
+      : [];
   const keys = [...new Set(installed.map((i) => softwareKey(i.type, i.slug)))];
   const rows = keys.length
     ? await db.vulnerability.findMany({ where: { softwareKeys: { hasSome: keys } } })
@@ -218,6 +254,7 @@ export async function rematchEnvironment(
     if (!found || found.resolvedAt) {
       const record = records.get(match.vulnerabilityId);
       opened.push({
+        orgId: env.site.orgId,
         siteId: env.site.id,
         siteName: env.site.name,
         environment: env.kind,
@@ -261,10 +298,37 @@ const SEVERITY_LABEL: Record<Severity, string> = {
   unknown: "Unrated",
 };
 
-/** One notification for a batch of new findings, worst first (A132). */
+/** One notification per company for a batch of new findings, worst first (A132, A199). */
 export async function notifyNewFindings(
   notifier: SecurityNotifier,
   opened: NewFinding[],
+): Promise<void> {
+  if (opened.length === 0 || !notifier.notify) return;
+  const byOrg = new Map<string, NewFinding[]>();
+  for (const f of opened) byOrg.set(f.orgId, [...(byOrg.get(f.orgId) ?? []), f]);
+  for (const group of byOrg.values()) await notifyOrgFindings(notifier, group);
+}
+
+async function notifyOrgFindings(notifier: SecurityNotifier, opened: NewFinding[]): Promise<void> {
+  if (opened.length === 0 || !notifier.notify) return;
+  // Staging findings are information only (A240): they get their own notification so they never
+  // turn a production alert into one that needs follow-up, or the other way round.
+  await notifyFindingGroup(
+    notifier,
+    opened.filter((f) => f.environment !== "STAGING"),
+    false,
+  );
+  await notifyFindingGroup(
+    notifier,
+    opened.filter((f) => f.environment === "STAGING"),
+    true,
+  );
+}
+
+async function notifyFindingGroup(
+  notifier: SecurityNotifier,
+  opened: NewFinding[],
+  staging: boolean,
 ): Promise<void> {
   if (opened.length === 0 || !notifier.notify) return;
   const sorted = [...opened].sort(
@@ -274,16 +338,17 @@ export async function notifyNewFindings(
   const sites = new Set(opened.map((f) => f.siteId));
   const lines = sorted.slice(0, 10).map((f) => {
     const fix = f.fixedIn ? `fixed in ${f.fixedIn}` : "no fix yet";
-    const env = f.environment === "STAGING" ? " (staging)" : "";
+    const env = staging ? " (staging)" : "";
     return `${SEVERITY_LABEL[f.severity]}: ${f.siteName}${env} · ${f.slug} ${f.installedVersion} — ${f.title} (${fix})`;
   });
   if (sorted.length > 10) lines.push(`…and ${sorted.length - 10} more on the Security page.`);
   await notifier.notify({
     kind: "vulnerability.found",
-    title: `${opened.length} new vulnerabilit${opened.length === 1 ? "y" : "ies"} on ${sites.size} site${sites.size === 1 ? "" : "s"}`,
+    title: `${opened.length} new vulnerabilit${opened.length === 1 ? "y" : "ies"} on ${sites.size} ${staging ? "staging " : ""}site${sites.size === 1 ? "" : "s"}`,
     body: lines.join("\n"),
     severity: worst === "critical" || worst === "high" ? "critical" : "warning",
     siteIds: [...sites],
+    staging,
   });
 }
 
@@ -375,18 +440,26 @@ export async function syncVulnerabilities(
       records: result.data.records.length,
       total: result.data.total,
     });
+    // The feed is shared, the findings aren't: the audit row lists only the actor's company's
+    // sites (the platform company's for the daily schedule), never another company's (A199).
+    const actorOrg = actor.userId
+      ? await deps.db.user.findUnique({ where: { id: actor.userId }, select: { orgId: true } })
+      : null;
+    const auditOrg = actorOrg?.orgId ?? (await platformOrgId(deps.db));
+    const ownOpened = opened.filter((f) => f.orgId === auditOrg);
     await audit(
       deps.db,
       {
         userId: actor.userId,
+        orgId: auditOrg,
         action: "vulnerabilities.sync",
         result: "success",
         ip: actor.ip,
-        siteIds: [...new Set(opened.map((f) => f.siteId))],
+        siteIds: [...new Set(ownOpened.map((f) => f.siteId))],
         meta: {
           records: result.data.records.length,
           total: result.data.total,
-          newFindings: opened.length,
+          newFindings: ownOpened.length,
           scheduled: actor.userId === null,
         },
       },

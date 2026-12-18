@@ -1,24 +1,33 @@
 "use server";
 
-import { GenerateReportRequest, SiteReportView } from "@ulixops/shared";
+import { GenerateReportRequest, reportRangeFromDays, SiteReportView } from "@ulixops/shared";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { apiSend } from "@/lib/api";
 import { apiAuth, requireSession } from "@/lib/auth";
 
-const EmailOk = z.object({ ok: z.literal(true), to: z.array(z.string()) });
+const EmailOk = z.object({
+  ok: z.literal(true),
+  to: z.array(z.string()),
+  cc: z.array(z.string()),
+  bcc: z.array(z.string()),
+});
 const SiteId = z.string().regex(/^[a-z0-9]{1,64}$/);
 
 export async function generateReportAction(
   siteId: string,
-  periodStart?: string,
+  from: string,
+  to: string,
 ): Promise<{ ok: true; report: SiteReportView } | { ok: false; error: string }> {
   await requireSession();
   const id = SiteId.safeParse(siteId);
   if (!id.success) return { ok: false, error: "Invalid site" };
+  const range = reportRangeFromDays(from, to);
+  if (!range.ok) return { ok: false, error: range.error };
   const body = GenerateReportRequest.parse({
     siteId: id.data,
-    ...(periodStart ? { periodStart } : {}),
+    periodStart: range.start.toISOString(),
+    periodEnd: range.end.toISOString(),
   });
   const res = await apiSend("POST", "/reports/generate", body, SiteReportView, await apiAuth(), {
     timeoutMs: 120_000,
@@ -30,13 +39,13 @@ export async function generateReportAction(
 
 export async function emailReportAction(
   reportId: string,
-  extraTo: string[],
-): Promise<{ ok: true; to: string[] } | { ok: false; error: string }> {
+  recipients: { to: string[]; cc: string[]; bcc: string[] },
+): Promise<{ ok: true; to: string[]; cc: string[]; bcc: string[] } | { ok: false; error: string }> {
   await requireSession();
   const res = await apiSend(
     "POST",
     `/reports/${reportId}/email`,
-    { to: extraTo },
+    recipients,
     EmailOk,
     await apiAuth(),
     { timeoutMs: 60_000 },
@@ -48,5 +57,5 @@ export async function emailReportAction(
   }
   revalidatePath("/reports");
   revalidatePath(`/reports/${reportId}`);
-  return { ok: true, to: res.data.to };
+  return { ok: true, to: res.data.to, cc: res.data.cc, bcc: res.data.bcc };
 }

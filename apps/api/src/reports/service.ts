@@ -1,8 +1,10 @@
 // Monthly site reports (P4-4, A165): generate, list, PDF, email.
+import { scheduledOrgWhere } from "../orgs/settings";
 import {
   monthLabelUtc,
   monthWindowUtc,
   previousMonthWindowUtc,
+  reportRangeLabel,
   ReportSummary,
   type ReportsOverview,
   type ReportSiteRow,
@@ -13,18 +15,49 @@ import type { SessionInfo } from "@ulixops/shared";
 import { Prisma } from "../generated/prisma/client";
 import { audit } from "../audit";
 import type { Db } from "../db";
-import type { Mailer } from "../notifications/channels";
+import { emailLogoAttachment, renderEmail, type EmailContent } from "../mail/template";
+import { channelReady, type Mailer } from "../notifications/channels";
 import { adminUserIds } from "../notifications/dispatch";
 import type { SecurityNotifier } from "../notify";
 import { activeSiteWhereForUser, canAccessSite } from "../sites/access";
+import type { RunnerClient } from "../runner/client";
 import { aggregateSiteMonth } from "./aggregate";
-import { buildReportPdf } from "./pdf";
+import { cloudflareForReport } from "./cloudflare";
+import { buildReportPdf, reportPdfFilename } from "./pdf";
+
+export class ReportRangeError extends Error {}
+
+const RANGE_MAX_MS = 366 * 24 * 60 * 60_000;
+
+function reportWindow(
+  input: GenerateReportRequest,
+  now: Date,
+): { start: Date; end: Date } | { error: string } {
+  if (input.periodStart && input.periodEnd) {
+    const start = new Date(input.periodStart);
+    const end = new Date(input.periodEnd);
+    if (!(end.getTime() > start.getTime())) {
+      return { error: "The end date is before the start date." };
+    }
+    if (end.getTime() - start.getTime() > RANGE_MAX_MS) {
+      return { error: "Pick a range of 366 days or less." };
+    }
+    if (start.getTime() > now.getTime()) return { error: "The start date is in the future." };
+    return { start, end };
+  }
+  if (input.periodStart) return monthWindowUtc(new Date(input.periodStart));
+  return previousMonthWindowUtc(now);
+}
 
 export interface ReportDeps {
   db: Db;
   now: () => Date;
   notifier?: SecurityNotifier;
   mailer?: Mailer | null;
+  /** Lets reports include Cloudflare figures; without it that section is left out. */
+  runner?: RunnerClient;
+  /** Absolute hub URL for the "Open the report" button in the email. */
+  publicUrl?: string;
 }
 
 function toView(row: {
@@ -50,7 +83,7 @@ function toView(row: {
     siteUrl,
     periodStart: row.periodStart.toISOString(),
     periodEnd: row.periodEnd.toISOString(),
-    label: monthLabelUtc(row.periodStart),
+    label: parsed.success ? parsed.data.label : reportRangeLabel(row.periodStart, row.periodEnd),
     status: row.status === "FAILED" ? "FAILED" : "READY",
     summary: parsed.success ? parsed.data : null,
     detail: row.detail,
@@ -63,9 +96,13 @@ function toView(row: {
 export async function listSites(
   db: Db,
   user?: SessionInfo["user"],
+  scheduledAt?: Date,
 ): Promise<ReportSiteRow[]> {
   const sites = await db.site.findMany({
-    where: user ? activeSiteWhereForUser(user) : { archived: false },
+    where: user
+      ? activeSiteWhereForUser(user)
+      : // The monthly run skips suspended and unpaid companies (A225).
+        { archived: false, ...(scheduledAt ? { org: scheduledOrgWhere(scheduledAt) } : {}) },
     select: { id: true, name: true, url: true, tags: true },
     orderBy: { name: "asc" },
   });
@@ -96,6 +133,7 @@ export async function reportsOverview(
   user: SessionInfo["user"],
 ): Promise<ReportsOverview> {
   const prev = previousMonthWindowUtc(deps.now());
+  const current = monthWindowUtc(deps.now());
   const siteScope = activeSiteWhereForUser(user);
   const [sites, recent] = await Promise.all([
     listSites(deps.db, user),
@@ -114,6 +152,11 @@ export async function reportsOverview(
       end: prev.end.toISOString(),
       label: monthLabelUtc(prev.start),
     },
+    currentMonth: {
+      start: current.start.toISOString(),
+      end: current.end.toISOString(),
+      label: monthLabelUtc(current.start),
+    },
   };
 }
 
@@ -122,9 +165,10 @@ export async function generateReport(
   input: GenerateReportRequest,
   actor: { userId: string | null; ip?: string | null },
 ): Promise<SiteReportView> {
-  const window = input.periodStart
-    ? monthWindowUtc(new Date(input.periodStart))
-    : previousMonthWindowUtc(deps.now());
+  const window = reportWindow(input, deps.now());
+  if ("error" in window) {
+    throw new ReportRangeError(window.error);
+  }
 
   const summary = await aggregateSiteMonth(
     deps.db,
@@ -133,11 +177,24 @@ export async function generateReport(
     window.end,
     deps.now(),
   );
+  if (summary && deps.runner) {
+    const cloudflare = await cloudflareForReport(
+      { db: deps.db, now: deps.now, runner: deps.runner },
+      input.siteId,
+      new Date(summary.periodStart),
+      new Date(summary.periodEnd),
+    );
+    if (cloudflare) summary.cloudflare = cloudflare;
+  }
 
   if (!summary) {
     const failed = await deps.db.siteReport.upsert({
       where: {
-        siteId_periodStart: { siteId: input.siteId, periodStart: window.start },
+        siteId_periodStart_periodEnd: {
+          siteId: input.siteId,
+          periodStart: window.start,
+          periodEnd: window.end,
+        },
       },
       create: {
         siteId: input.siteId,
@@ -174,7 +231,11 @@ export async function generateReport(
 
   const row = await deps.db.siteReport.upsert({
     where: {
-      siteId_periodStart: { siteId: input.siteId, periodStart: window.start },
+      siteId_periodStart_periodEnd: {
+        siteId: input.siteId,
+        periodStart: window.start,
+        periodEnd: window.end,
+      },
     },
     create: {
       siteId: input.siteId,
@@ -237,7 +298,9 @@ export async function getReport(
 ): Promise<SiteReportView | null> {
   const row = await deps.db.siteReport.findUnique({
     where: { id },
-    include: { site: { select: { name: true, url: true, tags: true, archived: true } } },
+    include: {
+      site: { select: { name: true, url: true, tags: true, archived: true, orgId: true } },
+    },
   });
   if (!row || !canAccessSite(user, row.site)) return null;
   return toView(row);
@@ -250,7 +313,7 @@ export async function reportPdfBuffer(
 ): Promise<{ filename: string; buffer: Buffer } | null> {
   const row = await deps.db.siteReport.findUnique({
     where: { id },
-    include: { site: { select: { tags: true, archived: true } } },
+    include: { site: { select: { tags: true, archived: true, orgId: true } } },
   });
   if (!row || row.status !== "READY" || !canAccessSite(user, row.site)) return null;
   const summary = ReportSummary.safeParse(row.summary);
@@ -258,52 +321,151 @@ export async function reportPdfBuffer(
   const buffer = await buildReportPdf(summary.data, {
     generatedAt: row.generatedAt.toISOString(),
   });
-  const safeName = summary.data.siteName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 40);
-  const filename = `ulixops-${safeName || summary.data.siteId}-${monthLabelUtc(row.periodStart).replace(/\s+/g, "-").toLowerCase()}.pdf`;
+  const filename = reportPdfFilename(
+    summary.data.siteName,
+    summary.data.siteId,
+    reportRangeLabel(row.periodStart, row.periodEnd),
+  );
   return { filename, buffer };
 }
 
+export interface ReportRecipients {
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+}
+
+function reportEmailContent(
+  row: { id: string; summary: unknown },
+  siteName: string,
+  label: string,
+  publicUrl: string,
+): EmailContent {
+  const parsed = ReportSummary.safeParse(row.summary);
+  const summary = parsed.success ? parsed.data : null;
+  const tone: EmailContent["tone"] = !summary
+    ? "info"
+    : summary.severity.critical > 0
+      ? "critical"
+      : summary.glance.open > 0 || summary.severity.warning > 0
+        ? "warning"
+        : "success";
+  const toneLabel =
+    tone === "critical"
+      ? "Needs attention"
+      : tone === "warning"
+        ? "Some open items"
+        : tone === "success"
+          ? "All clear"
+          : undefined;
+  return {
+    preheader: `${siteName}: monthly report for ${label}, PDF attached.`,
+    eyebrow: "Monthly report",
+    title: siteName,
+    tone,
+    ...(toneLabel ? { toneLabel } : {}),
+    paragraphs: [
+      `Here is the UlixOps report for ${siteName} covering ${label}. The full PDF is attached to this email.`,
+    ],
+    ...(summary
+      ? {
+          stats: [
+            { label: "Issues raised", value: String(summary.glance.raised) },
+            { label: "Fixed", value: String(summary.glance.fixed) },
+            { label: "Still open", value: String(summary.glance.open) },
+            { label: "Median fix time", value: summary.glance.medianFixLabel ?? "n/a" },
+          ],
+        }
+      : {}),
+    facts: [
+      { label: "Site", value: siteName },
+      { label: "Period", value: label },
+    ],
+    button: {
+      label: "Open the report in UlixOps",
+      url: `${publicUrl.replace(/\/$/, "")}/reports/${row.id}`,
+    },
+    footnote: "You received this report because someone at Ulix Digital sent it to you.",
+  };
+}
+
+/**
+ * `user`: the signed-in caller (report must be in their scope); omitted for the scheduler.
+ * `actor.includeAdmins`: also email the company's Admins. Only the monthly scheduler sets it;
+ * a person pressing "Email report" sends to the addresses they entered and nobody else.
+ */
 export async function emailReport(
   deps: ReportDeps,
   id: string,
-  extraTo: string[],
-  actor: { userId: string | null; ip?: string | null },
-): Promise<{ ok: true; to: string[] } | { ok: false; error: string }> {
-  if (!deps.mailer) return { ok: false, error: "smtp_not_configured" };
-  // Email is Admin-only; use a staff-shaped user so tag scope does not apply.
-  const pdf = await reportPdfBuffer(deps, id, {
-    id: actor.userId ?? "system",
-    email: "",
-    name: null,
-    role: "ADMIN",
-    viewTag: null,
-  });
-  if (!pdf) return { ok: false, error: "not_ready" };
-  const row = await deps.db.siteReport.findUniqueOrThrow({
+  recipients: ReportRecipients,
+  actor: { userId: string | null; ip?: string | null; includeAdmins?: boolean },
+  user?: SessionInfo["user"],
+): Promise<{ ok: true; to: string[]; cc: string[]; bcc: string[] } | { ok: false; error: string }> {
+  if (!deps.mailer || !(await channelReady(deps.mailer)))
+    return { ok: false, error: "smtp_not_configured" };
+  const row = await deps.db.siteReport.findUnique({
     where: { id },
-    include: { site: { select: { name: true } } },
+    include: { site: { select: { name: true, orgId: true } } },
   });
-  const adminIds = await adminUserIds(deps.db);
-  const admins = await deps.db.user.findMany({
-    where: { id: { in: adminIds }, active: true },
-    select: { email: true },
-  });
-  const to = [...new Set([...admins.map((a) => a.email), ...extraTo])].slice(0, 20);
-  if (to.length === 0) return { ok: false, error: "no_recipients" };
+  if (!row) return { ok: false, error: "not_ready" };
+  // Email is Admin-only; use a staff-shaped user of the site's company so tag scope does not
+  // apply but company scope does (A199).
+  const pdf = await reportPdfBuffer(
+    deps,
+    id,
+    user ?? {
+      id: actor.userId ?? "system",
+      email: "",
+      name: null,
+      blockedPermissions: [],
+      avatarVersion: 0,
+      role: "ADMIN",
+      viewTag: null,
+      orgId: row.site.orgId,
+    },
+  );
+  if (!pdf) return { ok: false, error: "not_ready" };
+  // "To Admins" means the Admins of the company that owns the site, never another company's.
+  const adminEmails: string[] = [];
+  if (actor.includeAdmins) {
+    const adminIds = await adminUserIds(deps.db, row.site.orgId);
+    const admins = await deps.db.user.findMany({
+      where: { id: { in: adminIds }, active: true, orgId: row.site.orgId },
+      select: { email: true },
+    });
+    adminEmails.push(...admins.map((a) => a.email));
+  }
+  // One address appears once, in the most visible place it was given (To, then CC, then BCC).
+  const seen = new Set<string>();
+  const unique = (list: string[]) =>
+    list.filter((a) => {
+      const k = a.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  const to = unique([...adminEmails, ...recipients.to]);
+  const cc = unique(recipients.cc ?? []);
+  const bcc = unique(recipients.bcc ?? []);
+  if (to.length === 0 || to.length + cc.length + bcc.length > 50)
+    return { ok: false, error: "no_recipients" };
 
-  const label = monthLabelUtc(row.periodStart);
+  const label = reportRangeLabel(row.periodStart, row.periodEnd);
   const siteName = row.site.name;
+  const mail = renderEmail(
+    reportEmailContent(row, siteName, label, deps.publicUrl ?? "http://localhost:3000"),
+  );
   try {
     await deps.mailer.send({
       to,
+      ...(cc.length ? { cc } : {}),
+      ...(bcc.length ? { bcc } : {}),
       subject: `UlixOps monthly report — ${siteName} — ${label}`,
-      text: `Attached is the UlixOps monthly report for ${siteName} (${label}).\n\nOpen UlixOps → Reports to view it in the hub.`,
+      text: mail.text,
+      html: mail.html,
       attachments: [
         { filename: pdf.filename, content: pdf.buffer, contentType: "application/pdf" },
+        emailLogoAttachment(),
       ],
     });
   } catch {
@@ -324,7 +486,7 @@ export async function emailReport(
 
   await deps.db.siteReport.update({
     where: { id },
-    data: { emailedAt: deps.now(), emailedTo: to },
+    data: { emailedAt: deps.now(), emailedTo: [...to, ...cc, ...bcc].slice(0, 20) },
   });
   await audit(
     deps.db,
@@ -334,11 +496,16 @@ export async function emailReport(
       result: "success",
       ip: actor.ip ?? null,
       siteIds: [row.siteId],
-      meta: { reportId: id, toCount: to.length },
+      meta: {
+        reportId: id,
+        toCount: to.length,
+        ccCount: cc.length,
+        bccCount: bcc.length,
+      },
     },
     deps.now(),
   );
-  return { ok: true, to };
+  return { ok: true, to, cc, bcc };
 }
 
 /** On the 1st of each month (UTC), generate previous-month reports for every active site. */
@@ -351,17 +518,24 @@ export async function runScheduledMonthlyReports(deps: ReportDeps): Promise<numb
   });
   if (already > 0) return 0;
 
-  const sites = await listSites(deps.db);
-  const periodStart = previousMonthWindowUtc(now).start;
+  const sites = await listSites(deps.db, undefined, now);
+  const period = previousMonthWindowUtc(now);
   let n = 0;
   for (const s of sites) {
     const view = await generateReport(deps, { siteId: s.siteId }, { userId: null });
     n++;
-    if (view.status === "READY" && deps.mailer) {
+    if (view.status === "READY" && deps.mailer && (await channelReady(deps.mailer))) {
       const latest = await deps.db.siteReport.findUnique({
-        where: { siteId_periodStart: { siteId: s.siteId, periodStart } },
+        where: {
+          siteId_periodStart_periodEnd: {
+            siteId: s.siteId,
+            periodStart: period.start,
+            periodEnd: period.end,
+          },
+        },
       });
-      if (latest) await emailReport(deps, latest.id, [], { userId: null });
+      if (latest)
+        await emailReport(deps, latest.id, { to: [] }, { userId: null, includeAdmins: true });
     }
   }
   return n;

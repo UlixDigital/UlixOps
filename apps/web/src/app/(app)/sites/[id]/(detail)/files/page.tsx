@@ -1,5 +1,5 @@
-// Site Files tab (A179): browse and edit the WordPress tree over SSH/SFTP.
-import { can, type FilesSftpConnectionView } from "@ulixops/shared";
+// Site Files tab (A179/A185): browse over a standalone FileZilla-style connection.
+import { type FilesSftpConnectionView, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,29 +29,23 @@ export default async function SiteFilesPage({
       ? "STAGING"
       : "PRODUCTION";
   const env = site.environments.find((e) => e.kind === kind) ?? site.environments[0];
-  const canRead = can(user.role, "sites.refresh") && !site.archived;
-  const canWrite = can(user.role, "sites.manage") && !site.archived;
+  const canRead = canUser(user, "sites.refresh") && !site.archived;
+  const canWrite = canUser(user, "sites.manage") && !site.archived;
 
   const filesSftp: FilesSftpConnectionView = env?.filesSftp ?? {
     enabled: false,
+    protocol: null,
     host: null,
     port: null,
     user: null,
     path: null,
-    authKind: "password",
+    logonType: "normal",
     credentialRef: null,
     passwordSet: false,
     hostKeyPinned: false,
   };
-  const canBrowse =
-    Boolean(env) &&
-    canRead &&
-    !site.archived &&
-    (filesSftp.enabled || Boolean(env?.hostKey));
-  // Do not block the page on the first SFTP list — the browser loads it (A183). Session pool
-  // on the runner then keeps later folder clicks fast.
+  const canBrowse = Boolean(env) && canRead && !site.archived && filesSftp.enabled;
   const keys = canWrite ? ((await vaultKeyNames(auth)) ?? []) : [];
-  if (env && !keys.includes(env.credentialRef)) keys.unshift(env.credentialRef);
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -60,9 +54,9 @@ export default async function SiteFilesPage({
           <div className="grid min-w-0 flex-1 basis-72 gap-1.5">
             <CardTitle className="text-base">Files</CardTitle>
             <CardDescription>
-              Browse the WordPress folder over SSH (SFTP). Admins can create, edit, upload, rename
-              and delete. Every change is audited; file contents are never stored in the audit log.
-              Prefer staging when trying edits.
+              Browse the WordPress folder over a dedicated SFTP/FTP connection (FileZilla-style).
+              Admins can create, edit, upload, rename and delete. Every change is audited; file
+              contents are never stored in the audit log. Prefer staging when trying edits.
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -90,7 +84,7 @@ export default async function SiteFilesPage({
           ) : site.archived ? (
             <Notice>Archived sites can&apos;t be edited.</Notice>
           ) : !canRead ? (
-            <Notice>You don&apos;t have permission to open files over SSH.</Notice>
+            <Notice>You don&apos;t have permission to open files.</Notice>
           ) : (
             <div className="grid gap-4">
               <FilesSftpSettings
@@ -98,27 +92,18 @@ export default async function SiteFilesPage({
                 kind={kind}
                 canWrite={canWrite}
                 initial={filesSftp}
-                credentialNames={keys.length ? keys : [env.credentialRef]}
-                defaults={{
-                  host: env.sshHost,
-                  user: env.sshUser,
-                  path: env.wpPath,
-                  credentialRef: env.credentialRef,
-                }}
+                credentialNames={keys}
               />
               {!canBrowse ? (
                 <Notice>
-                  Connection isn&apos;t tested yet. Run{" "}
-                  <Link href={`/sites/${site.id}`} className="text-link hover:underline">
-                    Test connection
-                  </Link>{" "}
-                  on the overview, or turn on a dedicated SFTP connection above (FileZilla host).
+                  Save a Files connection above (host, port, logon type, user, and password or key)
+                  to browse. This does not use Overview SSH.
                 </Notice>
               ) : (
                 <FilesBrowser
                   siteId={site.id}
                   kind={kind}
-                  wpPath={filesSftp.enabled && filesSftp.path ? filesSftp.path : env.wpPath}
+                  wpPath={filesSftp.path ?? "/"}
                   canWrite={canWrite}
                 />
               )}

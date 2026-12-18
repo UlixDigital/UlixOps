@@ -1,7 +1,4 @@
 // WordPress core updates (A135): update → update-db → health → rollback on failure.
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import type { RunnerJob } from "@ulixops/shared";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -110,7 +107,6 @@ describe.runIf(TEST_DATABASE_URL)("WordPress core update (Postgres)", () => {
     await resetData(ownerUrl);
     notices = [];
     jobs = [];
-    const storeDir = await mkdtemp(path.join(tmpdir(), "ulixops-core-"));
     app = createApp({
       auth,
       db,
@@ -118,7 +114,7 @@ describe.runIf(TEST_DATABASE_URL)("WordPress core update (Postgres)", () => {
       notifier,
       runner,
       sessionSecret: SECRET,
-      snapshotStore: new SnapshotStore(storeDir),
+      snapshotStore: new SnapshotStore(runner),
       defaultRetentionDays: 7,
     });
   });

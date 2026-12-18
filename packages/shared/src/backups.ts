@@ -15,6 +15,22 @@ export const BACKUP_KEY_REF = "BACKUP_ENCRYPTION_KEY";
 /** A Drive file id. */
 export const DriveFileId = z.string().regex(/^[A-Za-z0-9_-]{5,200}$/);
 
+/**
+ * Where a quick snapshot lives (A211): only ever on Google Drive, as `drive:<fileId>`. The hub
+ * keeps nothing on its own disk. Older rows (`quick/...`) pointed at hub files and are expired.
+ */
+export const SnapshotLocation = z.string().regex(/^drive:[A-Za-z0-9_-]{5,200}$/);
+export const SNAPSHOT_LOCATION_PREFIX = "drive:";
+export function snapshotLocationOf(fileId: string): string {
+  return `${SNAPSHOT_LOCATION_PREFIX}${fileId}`;
+}
+/** The Drive file id inside a snapshot location, or null for legacy/unknown locations. */
+export function driveFileIdOfLocation(location: string): string | null {
+  return SnapshotLocation.safeParse(location).success
+    ? location.slice(SNAPSHOT_LOCATION_PREFIX.length)
+    : null;
+}
+
 // ---- Runner jobs ---------------------------------------------------------------------------
 
 export const FullBackupPhase = z.enum(["database", "uploading", "verifying", "cleanup"]);

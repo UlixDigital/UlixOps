@@ -6,6 +6,8 @@ import {
   monthLabelUtc,
   monthWindowUtc,
   previousMonthWindowUtc,
+  reportRangeFromDays,
+  reportRangeLabel,
   ReportSummary,
 } from "./reports";
 
@@ -21,6 +23,20 @@ describe("month windows", () => {
     expect(start.toISOString()).toBe("2026-10-01T00:00:00.000Z");
     expect(end.toISOString()).toBe("2026-11-01T00:00:00.000Z");
     expect(monthLabelUtc(start)).toBe("October 2026");
+  });
+
+  it("accepts any UTC day range up to 366 days", () => {
+    const now = new Date("2026-11-27T12:00:00Z");
+    const range = reportRangeFromDays("2026-11-01", "2026-11-27", now);
+    expect(range.ok).toBe(true);
+    if (!range.ok) return;
+    expect(range.start.toISOString()).toBe("2026-11-01T00:00:00.000Z");
+    expect(range.end.toISOString()).toBe("2026-11-28T00:00:00.000Z");
+    expect(reportRangeLabel(range.start, range.end)).toBe("1 Nov 2026 – 27 Nov 2026");
+    expect(reportRangeFromDays("2026-11-20", "2026-11-01", now).ok).toBe(false);
+    expect(reportRangeFromDays("2026-11-01", "2027-11-02", now).ok).toBe(false);
+    const month = monthWindowUtc(new Date("2026-10-15T00:00:00Z"));
+    expect(reportRangeLabel(month.start, month.end)).toBe("October 2026");
   });
 });
 

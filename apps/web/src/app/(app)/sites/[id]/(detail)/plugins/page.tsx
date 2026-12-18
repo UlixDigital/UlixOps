@@ -1,12 +1,12 @@
 // Spec screen 5, Plugins & themes: inventory, activate / deactivate, and snapshot-first updates.
 import {
   BulkUpdateStatusResponse,
-  can,
   InventoryResponse,
   isClientViewer,
   siteActionPermission,
   versionJumpSafety,
   type BulkUpdatePlanItem,
+  canUser,
 } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { NoAccess } from "@/components/no-access";
@@ -38,6 +38,14 @@ export default async function PluginsPage({
     return <NoAccess role={user.role} what="plugins & themes" />;
   }
   const site = await loadSite((await params).id);
+  if (site.platform === "CUSTOM") {
+    return (
+      <Notice>
+        This is a custom site. Plugins, themes, and WordPress updates are not used. SSH, files,
+        health, and uptime still run from the other tabs.
+      </Notice>
+    );
+  }
   const env = pickEnvironment(site, (await searchParams).env);
   const auth = await apiAuth();
   const res = await apiGet(
@@ -75,7 +83,7 @@ export default async function PluginsPage({
   const themeUpdates = plan.filter((p) => p.asset === "theme").length;
   const updates = plan.length;
   const canBulk =
-    actions && can(user.role, siteActionPermission("plugin.update", env.kind)) && updates > 0;
+    actions && canUser(user, siteActionPermission("plugin.update", env.kind)) && updates > 0;
 
   const statusRes = await apiGet(
     `/sites/${site.id}/environments/${env.kind.toLowerCase()}/bulk-update/status`,
@@ -112,7 +120,7 @@ export default async function PluginsPage({
             )}
           </p>
         </div>
-        {can(user.role, "sites.refresh") && actions && (
+        {canUser(user, "sites.refresh") && actions && (
           <div className="flex flex-wrap gap-2">
             <RefreshInventory siteId={site.id} env={env} />
             <CheckInventoryUpdates siteId={site.id} env={env} />
@@ -130,26 +138,13 @@ export default async function PluginsPage({
           A plugin may be breaking the site: use Emergency → Deactivate a plugin.
         </Notice>
       )}
-      {inventory && inventory.warnings.length > 0 && (
-        <details className="rounded-md border px-3 py-2 text-sm">
-          <summary className="cursor-pointer">
-            {inventory.warnings.length} note{inventory.warnings.length === 1 ? "" : "s"} from the
-            last inventory
-          </summary>
-          <ul className="mt-2 grid gap-1 font-mono text-xs break-words whitespace-pre-wrap text-muted-foreground">
-            {inventory.warnings.map((w, i) => (
-              <li key={i}>{w}</li>
-            ))}
-          </ul>
-        </details>
-      )}
 
       {bulkStatus && (
         <BulkUpdateProgress
           status={bulkStatus}
           siteId={site.id}
           envQuery={envQuery}
-          canDismiss={can(user.role, "sites.refresh")}
+          canDismiss={canUser(user, "sites.refresh")}
         />
       )}
 
@@ -162,7 +157,7 @@ export default async function PluginsPage({
             .map((p) => ({ asset: "plugin" as const, name: p.name })),
           ...(inventory?.themes ?? []).map((t) => ({ asset: "theme" as const, name: t.name })),
         ]}
-        canManage={can(user.role, "sites.manage")}
+        canManage={canUser(user, "sites.manage")}
       />
 
       {!inventory ? (
@@ -183,7 +178,7 @@ export default async function PluginsPage({
             wpVersion={inventory.wpVersion}
             coreUpdateVersion={inventory.coreUpdateVersion ?? null}
             wpEngine={site.host === "WPENGINE"}
-            canUpdate={actions && can(user.role, siteActionPermission("core.update", env.kind))}
+            canUpdate={actions && canUser(user, siteActionPermission("core.update", env.kind))}
           />
           {canBulk && (
             <Card>
@@ -214,7 +209,8 @@ export default async function PluginsPage({
               <CardDescription>
                 {inventory.plugins.length} installed
                 {pluginUpdates > 0 && `, ${pluginUpdates} with an update available`}. Every update
-                takes a quick snapshot first so you can roll it back from Emergency.
+                saves a restore point to Google Drive first (blocked if Drive is unavailable) so you
+                can roll it back from Emergency.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -223,17 +219,17 @@ export default async function PluginsPage({
                 kind={env.kind}
                 plugins={inventory.plugins}
                 canActivate={
-                  actions && can(user.role, siteActionPermission("plugin.activate", env.kind))
+                  actions && canUser(user, siteActionPermission("plugin.activate", env.kind))
                 }
                 canDeactivate={
-                  actions && can(user.role, siteActionPermission("plugin.deactivate", env.kind))
+                  actions && canUser(user, siteActionPermission("plugin.deactivate", env.kind))
                 }
                 canDelete={
-                  actions && can(user.role, siteActionPermission("plugin.delete", env.kind))
+                  actions && canUser(user, siteActionPermission("plugin.delete", env.kind))
                 }
                 updatesChecked={Boolean(inventory.updatesCheckedAt)}
                 canUpdate={
-                  actions && can(user.role, siteActionPermission("plugin.update", env.kind))
+                  actions && canUser(user, siteActionPermission("plugin.update", env.kind))
                 }
               />
             </CardContent>
@@ -251,12 +247,8 @@ export default async function PluginsPage({
                 siteId={site.id}
                 kind={env.kind}
                 themes={inventory.themes}
-                canUpdate={
-                  actions && can(user.role, siteActionPermission("theme.update", env.kind))
-                }
-                canDelete={
-                  actions && can(user.role, siteActionPermission("theme.delete", env.kind))
-                }
+                canUpdate={actions && canUser(user, siteActionPermission("theme.update", env.kind))}
+                canDelete={actions && canUser(user, siteActionPermission("theme.delete", env.kind))}
                 updatesChecked={Boolean(inventory.updatesCheckedAt)}
               />
             </CardContent>

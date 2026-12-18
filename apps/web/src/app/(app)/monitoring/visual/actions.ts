@@ -1,6 +1,6 @@
 "use server";
 
-import { VisualCheckSettings } from "@ulixops/shared";
+import { VisualCheckSettings, VisualSiteConfig } from "@ulixops/shared";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { apiSend } from "@/lib/api";
@@ -46,4 +46,45 @@ export async function runVisualCheckAction(
   return { ok: true, checkId: res.data.checkId };
 }
 
-void Ok;
+const Accepted = z.object({ status: z.string(), accepted: z.string() });
+
+/** Make a changed page's new look its baseline (audited by the API). */
+export async function acceptVisualBaselineAction(
+  checkId: string,
+  slug: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  await requireSession();
+  if (!/^[a-z0-9]{1,64}$/i.test(checkId) || !/^[A-Za-z0-9._-]{1,80}$/.test(slug))
+    return { ok: false, error: "Invalid page" };
+  const res = await apiSend(
+    "POST",
+    `/visual-checks/${checkId}/pages/${slug}/accept`,
+    {},
+    Accepted,
+    await apiAuth(),
+  );
+  if (!res.ok) return { ok: false, error: "Could not accept this change" };
+  revalidatePath(`/monitoring/visual/${checkId}`);
+  revalidatePath("/monitoring/visual");
+  return { ok: true };
+}
+
+export async function saveVisualSiteConfigAction(
+  siteId: string,
+  kind: "PRODUCTION" | "STAGING",
+  raw: unknown,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  await requireSession();
+  const parsed = VisualSiteConfig.safeParse(raw);
+  if (!parsed.success) return { ok: false, error: "Check the page limit and the path rules" };
+  const res = await apiSend(
+    "PUT",
+    `/sites/${siteId}/environments/${kind.toLowerCase()}/visual-config`,
+    parsed.data,
+    Ok,
+    await apiAuth(),
+  );
+  if (!res.ok) return { ok: false, error: "Could not save the page rules" };
+  revalidatePath(`/sites/${siteId}/visual`);
+  return { ok: true };
+}

@@ -9,6 +9,7 @@ import { apiGet } from "@/lib/api";
 import { apiAuth } from "@/lib/auth";
 import { describeDevice, formatUtc, ROLE_LABELS, timeAgo } from "@/lib/format";
 import { AddPasskeyForm } from "@/components/passkey-buttons";
+import { AvatarForm } from "./avatar-form";
 import {
   removePasskeyAction,
   revokeOtherSessionsAction,
@@ -40,7 +41,13 @@ export default async function AccountPage() {
             <CardTitle className="text-base">Profile</CardTitle>
             <CardDescription>Your email and role are managed by an Admin.</CardDescription>
           </CardHeader>
-          <CardContent>
+          <CardContent className="grid gap-5">
+            <AvatarForm
+              userId={user.id}
+              name={user.name}
+              email={user.email}
+              version={user.avatarVersion}
+            />
             <ActionForm action={updateProfileAction} submitLabel="Save">
               <div className="grid gap-1.5">
                 <Label htmlFor="name">Name</Label>

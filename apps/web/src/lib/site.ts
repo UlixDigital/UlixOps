@@ -9,7 +9,12 @@ import { apiAuth } from "@/lib/auth";
 export const loadSite = cache(async (id: string): Promise<SiteView> => {
   if (!/^[a-z0-9]{1,64}$/.test(id)) notFound();
   const res = await apiGet(`/sites/${id}`, SiteView, await apiAuth());
-  if (!res.ok) notFound();
+  if (!res.ok) {
+    // Only a real "no such site" is a 404. A timeout or API error must not look like a deleted
+    // site: let the error screen offer a retry instead (A225).
+    if (res.error === "not_found" || res.error === "forbidden") notFound();
+    throw new Error("The site could not be loaded");
+  }
   return res.data;
 });
 

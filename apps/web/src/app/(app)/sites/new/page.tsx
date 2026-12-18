@@ -1,25 +1,23 @@
-import { can } from "@ulixops/shared";
+import { canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
-import Link from "next/link";
 import { NoAccess } from "@/components/no-access";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { vaultKeyNames } from "@/lib/credentials";
 import { createSiteAction } from "../actions";
 import { SiteForm } from "../site-form";
+import { BackLink } from "@/components/back-link";
 
 export const metadata: Metadata = { title: "Add site · UlixOps" };
 
 export default async function NewSitePage() {
   const { user } = await requireSession();
-  if (!can(user.role, "sites.manage")) return <NoAccess role={user.role} what="adding sites" />;
+  if (!canUser(user, "sites.manage")) return <NoAccess role={user.role} what="adding sites" />;
   const credentials = await vaultKeyNames(await apiAuth());
 
   return (
     <div className="grid max-w-3xl gap-4">
-      <Link href="/sites" className="text-sm text-muted-foreground hover:text-foreground">
-        ← Sites
-      </Link>
+      <BackLink href="/sites">Sites</BackLink>
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Add site</CardTitle>

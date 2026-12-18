@@ -1,7 +1,13 @@
 // Users & roles, My account, settings and alerts through the HTTP routes (real Postgres).
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData, TEST_DATABASE_URL, userWithSession } from "../../test/db";
+import {
+  asAppRole,
+  companyOrg,
+  resetData,
+  TEST_DATABASE_URL,
+  userWithSession,
+} from "../../test/db";
 import { createApp } from "../app";
 import { LoginGuard, MemoryCounter } from "../auth/limits";
 import { AuthService } from "../auth/service";
@@ -40,8 +46,10 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
     notifier,
     sessionSecret: SECRET,
     publicUrl: "https://ulixops.example.test",
-    envAllowedIps: ["192.0.2.50"],
-    configured: { vault: false, wpengine: true, smtp: false, slack: true },
+    // A199: a non-empty ALLOWED_IPS enforces the list for Ulix users on every API call, so these
+    // tests run without one (the office IP below is the caller).
+    envAllowedIps: [],
+    configured: { vault: false, wpengine: true, smtp: false, jira: true },
   });
 
   const as = (token: string, ip = OFFICE_IP) => ({
@@ -106,7 +114,7 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
       const inspect = await request(app)
         .post("/auth/setup/inspect")
         .send({ setupToken: link.searchParams.get("token") });
-      expect(inspect.body).toEqual({ email: "new.dev@example.test" });
+      expect(inspect.body).toEqual({ email: "new.dev@example.test", company: null });
       expect(await lastAudit("user.invite")).toMatchObject({
         userId: admin.user.id,
         ip: OFFICE_IP,
@@ -123,7 +131,15 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
       ).toBe(400);
       expect(alerts).toEqual([]);
 
-      await as(admin.token).post("/users", { email: "boss@example.test", role: "ADMIN" });
+      // A regular Admin cannot create another Admin (A229); a Super Admin can.
+      expect(
+        (await as(admin.token).post("/users", { email: "boss@example.test", role: "ADMIN" })).body,
+      ).toEqual({ error: "forbidden" });
+      expect(alerts).toEqual([]);
+      const root = await make("SUPER_ADMIN", "root@example.test");
+      await as(root.token)
+        .post("/users", { email: "boss@example.test", role: "ADMIN" })
+        .expect(201);
       expect(alerts.map((a) => a.kind)).toEqual(["ADMIN_ROLE_GRANTED"]);
     });
 
@@ -163,6 +179,22 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
       });
     });
 
+    it("keeps one Admin from taking over another Admin's account (A229)", async () => {
+      const admin = await make("ADMIN", "admin@example.test");
+      const peer = await make("ADMIN", "peer@example.test");
+      const root = await make("SUPER_ADMIN", "root@example.test");
+      for (const path of ["reset-2fa", "setup-link"])
+        expect((await as(admin.token).post(`/users/${peer.user.id}/${path}`)).body).toEqual({
+          error: "forbidden",
+        });
+      // The peer is untouched, and a Super Admin can still help a locked-out Admin.
+      expect(
+        (await db.user.findUniqueOrThrow({ where: { id: peer.user.id } })).twoFactorEnabled,
+      ).toBe(true);
+      await as(root.token).post(`/users/${peer.user.id}/setup-link`).expect(200);
+      await as(root.token).post(`/users/${peer.user.id}/reset-2fa`).expect(200);
+    });
+
     it("changes roles, records what changed, and stops Admins changing themselves", async () => {
       const admin = await make("ADMIN");
       const viewer = await make("VIEWER");
@@ -176,7 +208,12 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
         changes: { role: ["VIEWER", "DEVELOPER"], name: [null, "Vera"] },
       });
 
-      await as(admin.token).patch(`/users/${viewer.user.id}`, { role: "ADMIN" });
+      // Promoting someone to Admin is for Super Admins and Owners (A229).
+      expect(
+        (await as(admin.token).patch(`/users/${viewer.user.id}`, { role: "ADMIN" })).body,
+      ).toEqual({ error: "forbidden" });
+      const root = await make("SUPER_ADMIN", "root@example.test");
+      await as(root.token).patch(`/users/${viewer.user.id}`, { role: "ADMIN" }).expect(200);
       expect(alerts.map((a) => a.kind)).toEqual(["ADMIN_ROLE_GRANTED"]);
 
       for (const body of [{ role: "VIEWER" }, { active: false }]) {
@@ -230,6 +267,114 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
         via: "ui",
         from: "SUPER_ADMIN",
       });
+    });
+
+    it("lets a Super Admin block single permissions for an Admin, and the block bites at once", async () => {
+      const boss = await make("SUPER_ADMIN", "boss@example.test");
+      const admin = await make("ADMIN", "admin@example.test");
+      const peer = await make("ADMIN", "peer@example.test");
+      const viewer = await make("VIEWER", "viewer@example.test");
+
+      // Before: the Admin may use user management.
+      await as(admin.token).get("/users").expect(200);
+
+      // Only a Super Admin / Owner controls access: an Admin can't, even for a peer.
+      await as(admin.token)
+        .put(`/users/${peer.user.id}/access`, { blocked: ["dns.manage"] })
+        .expect(403);
+
+      // Block: it takes effect on the very next request, and the refusal is audited.
+      const set = await as(boss.token)
+        .put(`/users/${admin.user.id}/access`, { blocked: ["users.manage", "dns.manage"] })
+        .expect(200);
+      expect(set.body.blocked).toEqual(["dns.manage", "users.manage"]);
+      expect((await as(admin.token).get("/users")).status).toBe(403);
+      // Two refusals in the log: the earlier try to control access, and this blocked call.
+      expect(
+        await db.auditLog.count({ where: { action: "rbac.denied", userId: admin.user.id } }),
+      ).toBe(2);
+      expect((await lastAudit("user.access.change"))?.meta).toMatchObject({
+        subjectId: admin.user.id,
+        blockedBefore: [],
+        blockedAfter: ["dns.manage", "users.manage"],
+      });
+      // The list shows what is blocked.
+      const detail = await as(boss.token).get(`/users/${admin.user.id}`).expect(200);
+      expect(detail.body.user.blockedPermissions).toEqual(["dns.manage", "users.manage"]);
+
+      // Refused: yourself, the basics, a permission the role never had, roles that can't be limited.
+      await as(boss.token).put(`/users/${boss.user.id}/access`, { blocked: [] }).expect(409);
+      await as(boss.token)
+        .put(`/users/${peer.user.id}/access`, { blocked: ["sites.view"] })
+        .expect(400);
+      await as(boss.token)
+        .put(`/users/${peer.user.id}/access`, { blocked: ["platform.manage"] })
+        .expect(400);
+      await as(boss.token)
+        .put(`/users/${viewer.user.id}/access`, { blocked: ["plugins.view"] })
+        .expect(400);
+      await as(boss.token)
+        .put(`/users/${peer.user.id}/access`, { blocked: ["dns.manage", "dns.manage"] })
+        .expect(400);
+
+      // Allow again: an empty list restores the role's defaults.
+      await as(boss.token).put(`/users/${admin.user.id}/access`, { blocked: [] }).expect(200);
+      await as(admin.token).get("/users").expect(200);
+    });
+
+    it("stores a profile picture safely, serves it to the same company only, and lets it go", async () => {
+      const me = await make("ADMIN", "me@example.test");
+      const peer = await make("DEVELOPER", "peer@example.test");
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const put = (token: string, body: Buffer, type: string) =>
+        request(app)
+          .put("/account/avatar")
+          .set("authorization", `Bearer ${token}`)
+          .set("x-ulix-client-ip", OFFICE_IP)
+          .set("content-type", type)
+          .send(body);
+
+      // Nothing yet.
+      await as(me.token).get(`/account/avatar/${me.user.id}`).expect(404);
+
+      // A real PNG is accepted and the version goes up.
+      const set = await put(me.token, png, "image/png").expect(200);
+      expect(set.body).toEqual({ ok: true, avatarVersion: 1 });
+      expect((await lastAudit("account.avatar.set"))?.meta).toMatchObject({ type: "image/png" });
+
+      // A colleague in the same company can see it, with headers that stop it being run as script.
+      const got = await as(peer.token).get(`/account/avatar/${me.user.id}`).expect(200);
+      expect(got.headers["content-type"]).toBe("image/png");
+      expect(got.headers["x-content-type-options"]).toBe("nosniff");
+      expect(got.headers["content-security-policy"]).toContain("sandbox");
+      expect(Buffer.from(got.body)).toEqual(png);
+
+      // The summary shows the new version.
+      const detail = await as(me.token).get("/account").expect(200);
+      expect(detail.body.user.avatarVersion).toBe(1);
+
+      // Refused: SVG (even when labelled as an image), a lie about the type, empty, too big.
+      const svg = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>");
+      await put(me.token, svg, "image/png").expect(400);
+      await put(me.token, png, "image/jpeg").expect(400);
+      await put(me.token, Buffer.alloc(0), "image/png").expect(400);
+      await put(me.token, Buffer.concat([png, Buffer.alloc(300 * 1024)]), "image/png").expect(413);
+      await request(app)
+        .put("/account/avatar")
+        .set("authorization", `Bearer ${me.token}`)
+        .set("x-ulix-client-ip", OFFICE_IP)
+        .set("content-type", "image/svg+xml")
+        .send(svg)
+        .expect(400);
+
+      // Remove it.
+      const gone = await request(app)
+        .delete("/account/avatar")
+        .set("authorization", `Bearer ${me.token}`)
+        .set("x-ulix-client-ip", OFFICE_IP)
+        .expect(200);
+      expect(gone.body.avatarVersion).toBe(2);
+      await as(peer.token).get(`/account/avatar/${me.user.id}`).expect(404);
     });
 
     it("deactivating someone ends their sessions at once", async () => {
@@ -333,7 +478,7 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
       const res = await as(admin.token).get("/settings");
       expect(res.body).toMatchObject({
         currentIp: OFFICE_IP,
-        envAllowedIps: ["192.0.2.50"],
+        envAllowedIps: [],
         ipAllowlist: { enabled: false, entries: [] },
         policy: { idleMinutes: 30, absoluteHours: 12, lockAfterFailures: 5, lockMinutes: 15 },
       });
@@ -344,10 +489,10 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
         vault: "not_configured",
         wpengine: "configured",
         smtp: "not_configured",
-        slack: "configured",
+        jira: "configured",
         wordfence: "not_configured",
         drive: "not_configured",
-        cloudflare: "planned",
+        cloudflare: "not_configured",
       });
     });
 
@@ -363,15 +508,6 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
       ).toEqual({
         error: "would_lock_you_out",
       });
-      // Allowed through ALLOWED_IPS, the server-side way back in:
-      expect(
-        (
-          await put(
-            { enabled: true, entries: [{ cidr: "198.51.100.0/24", label: "VPN" }] },
-            "192.0.2.50",
-          )
-        ).status,
-      ).toBe(200);
 
       const saved = await put({
         enabled: true,
@@ -387,23 +523,36 @@ describe.runIf(TEST_DATABASE_URL)("admin features (Postgres)", () => {
           { cidr: "2001:db8::/32", label: "" },
         ],
       });
-      // Both saves share the fake clock's timestamp, so check the set of audit rows.
       const saves = await db.auditLog.findMany({ where: { action: "settings.ip_allowlist" } });
-      expect(saves.map((row) => row.meta)).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            before: { enabled: false, entries: [] },
-            after: { enabled: true, entries: [{ cidr: "198.51.100.0/24", label: "VPN" }] },
-          }),
-          expect.objectContaining({
-            before: { enabled: true, entries: [{ cidr: "198.51.100.0/24", label: "VPN" }] },
-          }),
-        ]),
-      );
-      expect((await request(app).get("/internal/ip-allowlist")).body).toEqual({
-        enabled: true,
-        cidrs: ["203.0.113.10", "2001:db8::/32"],
+      expect(saves.map((row) => row.meta)).toEqual([
+        expect.objectContaining({
+          before: { enabled: false, entries: [] },
+          after: {
+            enabled: true,
+            entries: [
+              { cidr: "203.0.113.10", label: "Office" },
+              { cidr: "2001:db8::/32", label: "" },
+            ],
+          },
+        }),
+      ]);
+      // A199: the list now guards Ulix Digital's users after sign-in, not every visitor.
+      const outside = (token: string) =>
+        request(app)
+          .get("/me")
+          .set("authorization", `Bearer ${token}`)
+          .set("x-ulix-client-ip", "192.0.2.77");
+      expect((await outside(admin.token)).status).toBe(403);
+      expect((await outside(admin.token)).body).toEqual({ error: "ip_not_allowed" });
+      expect((await as(admin.token).get("/me")).status).toBe(200);
+      const company = await companyOrg(db, "acme");
+      const acme = await userWithSession(db, "ADMIN", {
+        sessionSecret: SECRET,
+        now: NOW,
+        email: "admin@acme.example",
+        orgId: company.id,
       });
+      expect((await outside(acme.token)).status).toBe(200);
     });
   });
 

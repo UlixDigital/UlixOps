@@ -55,7 +55,7 @@ To run the whole stack in containers instead (production-like, only the web app 
 docker compose --profile testsite up -d --build
 ```
 
-On the production VPS, leave out `--profile testsite` and `docker-compose.dev.yml`. Live hub is AWS EC2 `ulixops@18.218.128.255`. Deployment to `ulixops.ulixdigital.com` (Cloudflare Tunnel + Access) is in [docs/DEPLOY.md](docs/DEPLOY.md): preferred `DEPLOY_HOST=ulixops@18.218.128.255 sh scripts/deploy-direct.sh`.
+On the production VPS, leave out `--profile testsite` and `docker-compose.dev.yml`. Live hub is AWS EC2 `ulixops@3.19.16.101`. Deployment to `ulixops.ulixdigital.com` (Cloudflare Tunnel + Access) is in [docs/DEPLOY.md](docs/DEPLOY.md): preferred `DEPLOY_HOST=ulixops@3.19.16.101 sh scripts/deploy-direct.sh`.
 
 ### First sign-in
 
@@ -110,33 +110,27 @@ There is no hosted CI. Before deploying, run `pnpm lint`, `pnpm format:check`, `
 
 Names only. Values live in `.env` locally (git-ignored) and in Infisical in production. See `.env.example`.
 
-| Name                       | Purpose                                                             |
-| -------------------------- | ------------------------------------------------------------------- |
-| `DATABASE_URL`             | PostgreSQL connection                                               |
-| `REDIS_URL`                | BullMQ queue                                                        |
-| `SESSION_SECRET`           | Session signing (from vault)                                        |
-| `INFISICAL_CLIENT_ID`      | Vault access (runner only), written by vault-setup                  |
-| `INFISICAL_CLIENT_SECRET`  | Vault access (runner only), written by vault-setup                  |
-| `WPENGINE_API_USER`        | WP Engine API                                                       |
-| `WPENGINE_API_PASSWORD`    | WP Engine API                                                       |
-| `SMTP_URL`                 | Email notifications                                                 |
-| `SLACK_WEBHOOK_URL`        | Slack notifications (optional)                                      |
-| `GOOGLE_DRIVE_SA_JSON_REF` | Vault ref for Drive service account (Phase 2)                       |
-| `CLOUDFLARE_API_TOKEN_REF` | Vault ref for DNS-scoped token (Phase 3)                            |
-| `ALLOWED_IPS`              | IP allowlist                                                        |
-| `SNAPSHOT_RETENTION_DAYS`  | Snapshot retention, default 7 (also editable in Settings)           |
-| `SNAPSHOT_ENCRYPTION_KEY`  | AES-256 key for quick snapshots (runner only, 64 hex)               |
-| `SNAPSHOT_STORE_DIR`       | Absolute folder for encrypted snapshots (default `/data/snapshots`) |
-| `POSTGRES_PASSWORD`        | Compose: Postgres password                                          |
-| `APP_DB_PASSWORD`          | Compose: password of the API's restricted database role             |
-| `MIGRATION_DATABASE_URL`   | Host-run dev: owner connection for `pnpm db:migrate`                |
-| `REDIS_PASSWORD`           | Compose: Redis password                                             |
-| `TEST_WP_DB_PASSWORD`      | Compose: test WordPress database password                           |
-| `API_URL`                  | Web → API base URL (default `http://localhost:4000`)                |
-| `API_PORT`                 | API listen port (default 4000)                                      |
-| `RUNNER_CONCURRENCY`       | Parallel jobs per runner (default 2)                                |
-| `PLUGIN_STORE_DIR`         | Absolute folder for plugin ZIPs (default `/data/plugins`)           |
-| `CLOUDFLARE_TUNNEL_TOKEN`  | Production only: Cloudflare Tunnel connector (server env file)      |
+| Name                       | Purpose                                                        |
+| -------------------------- | -------------------------------------------------------------- |
+| `DATABASE_URL`             | PostgreSQL connection                                          |
+| `REDIS_URL`                | BullMQ queue                                                   |
+| `SESSION_SECRET`           | Session signing (from vault)                                   |
+| `INFISICAL_CLIENT_ID`      | Vault access (runner only), written by vault-setup             |
+| `INFISICAL_CLIENT_SECRET`  | Vault access (runner only), written by vault-setup             |
+| `GOOGLE_DRIVE_SA_JSON_REF` | Vault ref for Drive service account (Phase 2)                  |
+| `CLOUDFLARE_API_TOKEN_REF` | Vault ref for DNS-scoped token (Phase 3)                       |
+| `ALLOWED_IPS`              | IP allowlist                                                   |
+| `SNAPSHOT_RETENTION_DAYS`  | Snapshot retention, default 7 (also editable in Settings)      |
+| `POSTGRES_PASSWORD`        | Compose: Postgres password                                     |
+| `APP_DB_PASSWORD`          | Compose: password of the API's restricted database role        |
+| `MIGRATION_DATABASE_URL`   | Host-run dev: owner connection for `pnpm db:migrate`           |
+| `REDIS_PASSWORD`           | Compose: Redis password                                        |
+| `TEST_WP_DB_PASSWORD`      | Compose: test WordPress database password                      |
+| `API_URL`                  | Web → API base URL (default `http://localhost:4000`)           |
+| `API_PORT`                 | API listen port (default 4000)                                 |
+| `RUNNER_CONCURRENCY`       | Parallel jobs per runner (default 2)                           |
+| `PLUGIN_STORE_DIR`         | Absolute folder for plugin ZIPs (default `/data/plugins`)      |
+| `CLOUDFLARE_TUNNEL_TOKEN`  | Production only: Cloudflare Tunnel connector (server env file) |
 
 ## Break-glass: if UlixOps is down
 

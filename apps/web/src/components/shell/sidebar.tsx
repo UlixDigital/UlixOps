@@ -8,9 +8,10 @@ import type { NavItem } from "@/lib/nav";
 import { SIDEBAR_COOKIE } from "@/lib/ui-prefs";
 import { cn } from "@/lib/utils";
 import { NAV_ICONS } from "./icons";
+import { useUnread } from "./unread";
 
 function isActive(pathname: string, href: string) {
-  return href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+  return pathname === href || pathname.startsWith(`${href}/`);
 }
 
 export function NavList({
@@ -18,19 +19,40 @@ export function NavList({
   later,
   collapsed = false,
   onNavigate,
+  unread = 0,
 }: {
   main: NavItem[];
   later: NavItem[];
   collapsed?: boolean;
   onNavigate?: () => void;
+  /** Unread notifications, shown on the Notifications row; hidden at 0. */
+  unread?: number;
 }) {
   const pathname = usePathname();
   const row = (item: NavItem) => {
     const Icon = NAV_ICONS[item.icon];
+    const count = item.href === "/notifications" ? unread : 0;
+    const countText = count > 99 ? "99+" : String(count);
     const body = (
       <>
-        <Icon aria-hidden className="size-4 shrink-0" />
+        <span className="relative shrink-0">
+          <Icon aria-hidden className={cn(collapsed ? "size-5" : "size-[18px]")} />
+          {collapsed && count > 0 && (
+            <span
+              aria-hidden
+              className="absolute -top-2 -right-2.5 min-w-4 rounded-full bg-destructive px-1 text-center text-[10px] leading-4 font-semibold text-white ring-2 ring-sidebar-brand"
+            >
+              {countText}
+            </span>
+          )}
+        </span>
         {!collapsed && <span className="truncate">{item.label}</span>}
+        {!collapsed && count > 0 && (
+          <span className="ml-auto min-w-5 rounded-full bg-destructive px-1.5 text-center text-[11px] leading-5 font-semibold text-white tabular-nums">
+            {countText}
+          </span>
+        )}
+        {count > 0 && <span className="sr-only">{`${count} unread`}</span>}
         {!collapsed && item.soon && (
           <span className="ml-auto rounded bg-sidebar-accent px-1.5 py-0.5 text-[10px] font-medium text-sidebar-accent-foreground/80">
             Soon
@@ -39,7 +61,7 @@ export function NavList({
       </>
     );
     const base = cn(
-      "flex h-9 items-center gap-3 rounded-md px-2.5 text-sm",
+      "flex h-10 w-full items-center gap-3 rounded-xl px-3 text-sm",
       collapsed && "justify-center px-0",
     );
     if (item.soon) {
@@ -67,7 +89,7 @@ export function NavList({
             base,
             "transition-colors duration-150",
             active
-              ? "bg-sidebar-primary font-medium text-sidebar-primary-foreground"
+              ? "bg-sidebar-primary font-medium text-sidebar-primary-foreground shadow-[inset_0_1px_0_rgb(255_255_255/0.25)]"
               : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
           )}
         >
@@ -77,8 +99,8 @@ export function NavList({
     );
   };
   return (
-    <nav aria-label="Main" className="grid gap-6">
-      <ul className="grid gap-0.5">{main.map(row)}</ul>
+    <nav aria-label="Main" className={cn("grid", collapsed ? "gap-1" : "gap-6")}>
+      <ul className={cn("grid", collapsed ? "gap-1" : "gap-0.5")}>{main.map(row)}</ul>
       {later.length > 0 ? (
         <div className="grid gap-1">
           {!collapsed && (
@@ -86,7 +108,7 @@ export function NavList({
               Later phases
             </p>
           )}
-          <ul className="grid gap-0.5">{later.map(row)}</ul>
+          <ul className={cn("grid", collapsed ? "gap-1" : "gap-0.5")}>{later.map(row)}</ul>
         </div>
       ) : null}
     </nav>
@@ -97,11 +119,14 @@ export function Sidebar({
   main,
   later,
   initiallyCollapsed,
+  initialUnread = 0,
 }: {
   main: NavItem[];
   later: NavItem[];
   initiallyCollapsed: boolean;
+  initialUnread?: number;
 }) {
+  const unread = useUnread(initialUnread);
   const [collapsed, setCollapsed] = useState(initiallyCollapsed);
   const toggle = () => {
     const next = !collapsed;
@@ -112,32 +137,29 @@ export function Sidebar({
   return (
     <aside
       className={cn(
-        "sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar-brand text-sidebar-foreground transition-[width] duration-150 md:flex",
+        "glass sticky top-3 hidden h-[calc(100dvh-1.5rem)] shrink-0 flex-col text-sidebar-foreground transition-[width] duration-150 md:flex",
         collapsed ? "w-16" : "w-64",
       )}
     >
       <div
-        className={cn(
-          "flex h-16 shrink-0 items-center px-3",
-          collapsed && "justify-center px-0",
-        )}
+        className={cn("flex h-16 shrink-0 items-center px-3", collapsed && "justify-center px-0")}
       >
         <BrandLogo compact={collapsed} priority />
       </div>
-      <div className="flex-1 overflow-y-auto px-2 py-2">
-        <NavList main={main} later={later} collapsed={collapsed} />
+      <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-2 py-2">
+        <NavList main={main} later={later} collapsed={collapsed} unread={unread} />
       </div>
-      <div className="border-t border-sidebar-border p-2">
+      <div className="border-t border-foreground/10 p-2">
         <button
           type="button"
           onClick={toggle}
           aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           className={cn(
-            "flex h-9 w-full items-center gap-3 rounded-md px-2.5 text-sm text-sidebar-foreground/70 transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+            "flex h-10 w-full items-center gap-3 rounded-xl px-3 text-sm text-sidebar-foreground/70 transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
             collapsed && "justify-center px-0",
           )}
         >
-          <Toggle aria-hidden className="size-4" />
+          <Toggle aria-hidden className={collapsed ? "size-5" : "size-[18px]"} />
           {!collapsed && "Collapse"}
         </button>
       </div>

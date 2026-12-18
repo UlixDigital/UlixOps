@@ -4,6 +4,7 @@
 // running. Every item: quick snapshot → update → health check → rollback on failure; the first
 // problem stops the run, and a rolled-back version is held until a newer one is offered.
 // Switching on always goes through an ApprovalRequest (`site.autoupdate.enable`).
+import { scheduledOrgWhere } from "../orgs/settings";
 import { randomUUID } from "node:crypto";
 import {
   type AutoUpdateCandidate,
@@ -47,6 +48,7 @@ import type {
 } from "../generated/prisma/client";
 import type { SecurityNotifier } from "../notify";
 import type { RunnerClient } from "../runner/client";
+import { type AccessUser, activeSiteWhereForUser, siteWhereForUser } from "../sites/access";
 import { items } from "../sites/operations";
 import type { VisualStore } from "../visual/store";
 import {
@@ -115,9 +117,10 @@ export function runView(row: AutoUpdateRun): AutoUpdateRunView {
 // ---- Views ---------------------------------------------------------------------------------
 
 /** Pending `site.autoupdate.enable` requests that include this site. */
-async function pendingFor(db: Db, siteId: string) {
+async function pendingFor(db: Db, orgId: string, siteId: string) {
   return db.approvalRequest.findFirst({
     where: {
+      orgId,
       action: "site.autoupdate.enable",
       status: "PENDING",
       payload: { path: ["siteIds"], array_contains: [siteId] },
@@ -138,7 +141,7 @@ export async function autoUpdateView(
       orderBy: { startedAt: "desc" },
       take: RUNS_SHOWN,
     }),
-    pendingFor(db, site.id),
+    pendingFor(db, site.orgId, site.id),
   ]);
   const window = windowOf(row);
   return {
@@ -165,11 +168,12 @@ function nextWindowAt(row: AutoUpdateSchedule, now: Date): Date {
 
 export async function autoUpdateOverview(
   deps: Pick<AutoUpdateDeps, "db" | "now">,
+  user: AccessUser,
 ): Promise<AutoUpdateOverviewRow[]> {
   const { db } = deps;
   const [sites, pending] = await Promise.all([
     db.site.findMany({
-      where: { archived: false },
+      where: activeSiteWhereForUser(user),
       include: {
         environments: { select: { kind: true } },
         autoUpdate: true,
@@ -178,7 +182,7 @@ export async function autoUpdateOverview(
       orderBy: { name: "asc" },
     }),
     db.approvalRequest.findMany({
-      where: { action: "site.autoupdate.enable", status: "PENDING" },
+      where: { orgId: user.orgId, action: "site.autoupdate.enable", status: "PENDING" },
       select: { payload: true },
     }),
   ]);
@@ -313,7 +317,7 @@ export async function requestEnable(
   deps: AutoUpdateDeps,
   siteIds: string[],
   fallback: AutoUpdateWindow | undefined,
-  user: { id: string; role: RoleName },
+  user: AccessUser & { id: string; role: RoleName },
   ip: string | null,
 ): Promise<
   | { ok: true; requestId: string; selfApproved: boolean; count: number }
@@ -322,6 +326,7 @@ export async function requestEnable(
   const { db } = deps;
   const sites = await db.site.findMany({
     where: {
+      ...siteWhereForUser(user),
       id: { in: siteIds },
       archived: false,
       environments: { some: { kind: "PRODUCTION", hostKey: { not: null } } },
@@ -408,7 +413,8 @@ async function runDue(deps: RunDeps): Promise<void> {
   }
 
   const schedules = await db.autoUpdateSchedule.findMany({
-    where: { enabled: true, site: { archived: false } },
+    // Suspended and unpaid companies get no unattended changes to their sites (A225).
+    where: { enabled: true, site: { archived: false, org: scheduledOrgWhere(deps.now()) } },
     include: { site: { include: { environments: true } } },
   });
   for (const s of schedules) {

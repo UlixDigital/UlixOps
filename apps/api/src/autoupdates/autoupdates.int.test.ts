@@ -103,7 +103,7 @@ describe.runIf(TEST_DATABASE_URL)("scheduled updates (Postgres)", () => {
             includesDb: false,
             sha256: SHA,
             sizeBytes: 10,
-            location: `quick/content/${SHA}.bin`,
+            location: "drive:fileAAAAAAAAAA",
             detail: "Snapshot ready",
             durationMs: 1,
           };
@@ -140,7 +140,7 @@ describe.runIf(TEST_DATABASE_URL)("scheduled updates (Postgres)", () => {
     includesDb: false,
     sha256: SHA,
     sizeBytes: 10,
-    location: `quick/content/${SHA}.bin`,
+    location: "drive:fileAAAAAAAAAA",
     detail: "Restored",
     durationMs: 1,
   });

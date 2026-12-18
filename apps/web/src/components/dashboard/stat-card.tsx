@@ -39,7 +39,7 @@ export function StatCard({
       <p className="mt-1 text-[11px] text-muted-foreground">{hint}</p>
     </>
   );
-  const className = cn("block rounded-lg border bg-card p-4 shadow-sm", TONE[tone]);
+  const className = cn("glass block p-4 sm:p-5", TONE[tone]);
   if (href)
     return (
       <Link href={href} className={cn(className, "transition-colors hover:bg-muted/40")}>

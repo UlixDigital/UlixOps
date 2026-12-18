@@ -7,6 +7,7 @@ import {
   PasskeyLoginRequest,
   SessionRequest,
   SetupInspectRequest,
+  RegisterCompanyRequest,
   SetupPasswordRequest,
   TotpRequest,
 } from "@ulixops/shared";
@@ -41,10 +42,13 @@ const STATUS: Record<AuthErrorCode, number> = {
   runner_failed: 502,
   url_taken: 409,
   name_taken: 409,
+  credential_in_use: 409,
+  custom_site: 409,
   out_of_date: 409,
   own_request: 409,
   already_decided: 409,
   connection_untested: 409,
+  connection_required: 409,
   site_busy: 409,
   site_archived: 409,
   no_snapshot: 404,
@@ -84,11 +88,30 @@ const STATUS: Record<AuthErrorCode, number> = {
   dns_failed: 502,
   record_outside_zone: 400,
   alert_state: 409,
+  jira_not_available: 409,
+  jira_failed: 502,
+  jira_busy: 409,
+  jira_has_ticket: 409,
+  jira_no_such_task: 409,
   record_not_managed: 409,
   smtp_not_configured: 503,
   not_ready: 404,
   no_recipients: 400,
   send_failed: 502,
+  ip_not_allowed: 403,
+  site_limit_reached: 403,
+  company_suspended: 403,
+  already_registered: 409,
+  not_suspended: 409,
+  billing_not_configured: 503,
+  billing_failed: 502,
+  already_subscribed: 409,
+  not_subscribed: 409,
+  too_many_sites: 409,
+  custom_plan: 409,
+  same_plan: 409,
+  host_not_allowed: 400,
+  not_registered: 409,
 };
 
 /** Validates the body with Zod, then maps a service Result to JSON. Errors carry only a code. */
@@ -139,6 +162,10 @@ export function authRouter(auth: AuthService): Router {
     route(SetupPasswordRequest, (b) => auth.setPassword(b.setupToken, b.password, b.context)),
   );
   router.post(
+    "/register",
+    route(RegisterCompanyRequest, (b) => auth.registerCompany(b, b.context)),
+  );
+  router.post(
     "/2fa/enroll/start",
     route(EnrollStartRequest, (b) => auth.startEnrollment(b.challengeToken)),
   );
@@ -148,7 +175,9 @@ export function authRouter(auth: AuthService): Router {
   );
   router.post(
     "/session",
-    route(SessionRequest, (b) => auth.validateSession(b.sessionToken)),
+    route(SessionRequest, (b) =>
+      auth.validateSession(b.sessionToken, { touch: b.passive !== true }),
+    ),
   );
   router.post(
     "/logout",

@@ -13,7 +13,7 @@ import { z } from "zod";
 import type { Db } from "../db";
 import type { Prisma } from "../generated/prisma/client";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
-import { activeSiteWhereForUser } from "../sites/access";
+import { activeSiteWhereForUser, findSiteForUser } from "../sites/access";
 import { isSyncing, readFeedStatus, syncVulnerabilities, type VulnDeps } from "./service";
 
 /** Resolved findings stay visible this long on a site's Security tab. */
@@ -126,6 +126,11 @@ export function vulnerabilitiesRouter(deps: VulnDeps): Router {
   });
 
   router.post("/sync", canSync, (req, res) => {
+    // The Wordfence feed and its API key are Ulix Digital's own: companies cannot trigger it (A225).
+    if (!sessionOf(req).org.isPlatform) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
     if (isSyncing()) {
       res.status(409).json({ error: "sync_running" });
       return;
@@ -154,9 +159,7 @@ export function siteVulnerabilitiesRouter(deps: VulnDeps): Router {
 
   router.get("/:id/vulnerabilities", canView, async (req, res) => {
     const id = RecordId.safeParse(req.params.id);
-    const site = id.success
-      ? await db.site.findUnique({ where: { id: id.data }, select: { id: true } })
-      : null;
+    const site = id.success ? await findSiteForUser(db, sessionOf(req).user, id.data) : null;
     if (!site) {
       res.status(404).json({ error: "not_found" });
       return;

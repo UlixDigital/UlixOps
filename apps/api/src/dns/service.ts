@@ -18,6 +18,15 @@ import {
   type RoleName,
   recordsFingerprint,
   DnsPurgeResult,
+  CfInsightsResult,
+  type CfInsightsView,
+  type CfOverview,
+  type CfOverviewRow,
+  assessPosture,
+  cacheRatio,
+  CF_SUMMARY_DAYS,
+  issueLines,
+  type SiteCloudflareView,
 } from "@ulixops/shared";
 import { z } from "zod";
 import { type ApprovalsDeps, requestApproval, selfApproveIfAllowed } from "../approvals/routes";
@@ -25,6 +34,7 @@ import { audit } from "../audit";
 import type { Db } from "../db";
 import type { Prisma } from "../generated/prisma/client";
 import type { SecurityNotifier } from "../notify";
+import { platformOrgId } from "../orgs/platform";
 import type { RunnerClient } from "../runner/client";
 
 export interface DnsDeps {
@@ -88,8 +98,15 @@ export function statusView(s: StoredStatus): DnsSyncStatus {
   return { running: s.running, lastRunAt: s.lastRunAt, ok: s.ok, error: s.error };
 }
 
+/** A sync that says it is running but started over this long ago died with an API restart. */
+const STALE_SYNC_MS = 15 * 60_000;
+
 export function dnsSyncDue(s: StoredStatus, at: Date): boolean {
-  if (s.running) return false;
+  if (s.running) {
+    // The flag is stored, but the work lives in memory: after a restart it would never clear.
+    const startedAt = s.startedAt ? Date.parse(s.startedAt) : NaN;
+    if (!(at.getTime() - startedAt >= STALE_SYNC_MS)) return false;
+  }
   if (!s.lastRunAt) return true;
   return at.getTime() - Date.parse(s.lastRunAt) >= DNS_SYNC_EVERY_MS;
 }
@@ -202,10 +219,12 @@ async function syncZone(deps: DnsDeps, zone: { id: string; name: string }): Prom
       ok: true,
     },
   });
+  // DNS is a Ulix Digital (platform) feature: the audit row and alert belong to it (A199).
   const siteIds = await siteIdsFor(db, zone.name);
   await audit(
     db,
     {
+      orgId: await platformOrgId(db),
       userId: null,
       action: "dns.external_change",
       result: "alert",
@@ -224,10 +243,14 @@ async function syncZone(deps: DnsDeps, zone: { id: string; name: string }): Prom
   });
 }
 
-/** Sites whose production URL is in this zone (for audit rows, alerts and the zone view). */
+/**
+ * Sites whose production URL is in this zone (for audit rows, alerts and the zone view). Only
+ * platform-org sites: DNS is Ulix Digital's feature, so its rows and alerts never name (or get
+ * filed under) another company's site (A199).
+ */
 export async function sitesInZone(db: Db, zone: string) {
   const envs = await db.siteEnvironment.findMany({
-    where: { kind: "PRODUCTION", site: { archived: false } },
+    where: { kind: "PRODUCTION", site: { archived: false, orgId: await platformOrgId(db) } },
     select: { url: true, site: { select: { id: true, name: true } } },
   });
   return envs
@@ -271,8 +294,14 @@ export async function syncDns(
   if (syncing) return readDnsStatus(db);
   syncing = true;
   const started = now();
-  const prev = await readDnsStatus(db);
-  await writeDnsStatus(db, { ...prev, running: true, startedAt: started.toISOString() });
+  let prev: StoredStatus;
+  try {
+    prev = await readDnsStatus(db);
+    await writeDnsStatus(db, { ...prev, running: true, startedAt: started.toISOString() });
+  } catch (error) {
+    syncing = false; // a database error here must not leave syncing stuck on (A225)
+    throw error;
+  }
   let status: StoredStatus = {
     ...prev,
     running: false,
@@ -573,7 +602,7 @@ async function runRollback(deps: DnsDeps, rollbackId: string, decidedById: strin
       at,
     );
   };
-  const outcome = await withZone(row.zoneId, async () => {
+  const attempt = async () => {
     let current: DnsRecord[];
     try {
       current = await fetchRecords(deps, row.zoneId);
@@ -599,7 +628,18 @@ async function runRollback(deps: DnsDeps, rollbackId: string, decidedById: strin
           lines,
         )
       : finish(true, `${ops.length} change${ops.length === 1 ? "" : "s"} applied.`, lines);
-  });
+  };
+  // Whatever goes wrong (runner timeout, bad answer), the rollback must end as FAILED with an
+  // audit row, never stay APPROVED for ever with Cloudflare half changed (A225).
+  const outcome = await withZone(row.zoneId, () =>
+    attempt().catch((error) =>
+      finish(
+        false,
+        `The rollback was interrupted (${error instanceof Error ? error.name : "error"}). Cloudflare may have applied some changes: compare the records with the snapshot.`,
+        [],
+      ),
+    ),
+  );
   if (outcome === "busy")
     await finish(
       false,
@@ -709,4 +749,125 @@ export async function setChecklistItem(
     now(),
   );
   return true;
+}
+
+// ---- Cloudflare insight (A218): read-only ----------------------------------------------------
+
+const INSIGHTS_TTL_MS = 5 * 60_000;
+const insightsCache = new Map<string, { at: number; view: CfInsightsView }>();
+
+/** Metrics and security posture of one zone, read through the runner and cached for 5 minutes. */
+export async function zoneInsights(
+  deps: DnsDeps,
+  zoneId: string,
+  refresh: boolean,
+): Promise<{ ok: true; view: CfInsightsView } | { ok: false; error: string }> {
+  const hit = insightsCache.get(zoneId);
+  const t = deps.now().getTime();
+  if (hit && !refresh && t - hit.at < INSIGHTS_TTL_MS) return { ok: true, view: hit.view };
+  const result = CfInsightsResult.parse(
+    await deps.runner.run({ type: "cf.insights", zoneId }, JOB_TIMEOUT_MS),
+  );
+  if (!result.ok) return { ok: false, error: result.error };
+  const view: CfInsightsView = { fetchedAt: deps.now().toISOString(), insights: result.insights };
+  insightsCache.set(zoneId, { at: t, view });
+  return { ok: true, view };
+}
+
+export function clearInsightsCache(): void {
+  insightsCache.clear();
+}
+
+/** The zone that holds this site's production domain (longest matching zone name wins). */
+export async function zoneForSite(db: Db, siteId: string): Promise<SiteCloudflareView> {
+  const [status, env, zones] = await Promise.all([
+    readDnsStatus(db),
+    db.siteEnvironment.findFirst({
+      where: { siteId, kind: "PRODUCTION", site: { archived: false } },
+      select: { url: true },
+    }),
+    db.dnsZone.findMany({ where: { removedAt: null } }),
+  ]);
+  let host = "";
+  try {
+    host = env ? new URL(env.url).hostname.toLowerCase().replace(/^www\./, "") : "";
+  } catch {
+    host = "";
+  }
+  const match = zones
+    .filter((z) => host === z.name || host.endsWith(`.${z.name}`))
+    .sort((a, b) => b.name.length - a.name.length)[0];
+  return {
+    tokenSet: !status.tokenMissing,
+    zone: match
+      ? {
+          id: match.id,
+          name: match.name,
+          status: match.status,
+          paused: match.paused,
+          plan: match.plan,
+        }
+      : null,
+  };
+}
+
+/** Every zone's headline numbers and open posture issues, three zones at a time (A219). */
+export async function insightsOverview(deps: DnsDeps, refresh: boolean): Promise<CfOverview> {
+  const zones = await deps.db.dnsZone.findMany({
+    where: { removedAt: null },
+    orderBy: { name: "asc" },
+    select: { id: true, name: true },
+  });
+  const rows: CfOverviewRow[] = new Array(zones.length);
+  let next = 0;
+  const worker = async () => {
+    for (let i = next++; i < zones.length; i = next++) {
+      const zone = zones[i];
+      if (!zone) continue;
+      const base = { zoneId: zone.id, name: zone.name };
+      try {
+        const result = await zoneInsights(deps, zone.id, refresh);
+        if (!result.ok) {
+          rows[i] = {
+            ...base,
+            requests: null,
+            cacheRatio: null,
+            threats: null,
+            issues: [],
+            issueCount: 0,
+            unknownCount: 0,
+            error: result.error.slice(0, 300),
+          };
+          continue;
+        }
+        const { metrics, settings } = result.view.insights;
+        const days = metrics.ok ? metrics.data.days.slice(-CF_SUMMARY_DAYS) : null;
+        const findings = settings.ok ? assessPosture(settings.data) : [];
+        const lines = issueLines(findings);
+        rows[i] = {
+          ...base,
+          requests: days ? days.reduce((a, d) => a + d.requests, 0) : null,
+          cacheRatio: days ? cacheRatio(days) : null,
+          threats: days ? days.reduce((a, d) => a + d.threats, 0) : null,
+          issues: lines.slice(0, 4),
+          issueCount: lines.length,
+          unknownCount: settings.ok ? findings.filter((f) => f.level === "unknown").length : 0,
+          error: settings.ok ? null : settings.error,
+        };
+      } catch {
+        rows[i] = {
+          ...base,
+          requests: null,
+          cacheRatio: null,
+          threats: null,
+          issues: [],
+          issueCount: 0,
+          unknownCount: 0,
+          error: "The runner didn't answer in time.",
+        };
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  return { fetchedAt: deps.now().toISOString(), rows };
 }

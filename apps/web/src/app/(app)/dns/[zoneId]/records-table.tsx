@@ -74,9 +74,7 @@ export function RecordsTable({
           <span
             className={cn(
               "rounded-md px-1.5 py-0.5 text-xs font-medium whitespace-nowrap",
-              row.original.proxied
-                ? "bg-primary/10 text-primary"
-                : "bg-muted text-muted-foreground",
+              row.original.proxied ? "bg-primary/10 text-link" : "bg-muted text-muted-foreground",
             )}
           >
             {row.original.proxied ? "Proxied" : "DNS only"}

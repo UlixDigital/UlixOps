@@ -19,14 +19,14 @@ export async function saveNotificationPrefsAction(
 ): Promise<ActionState> {
   const base = defaultNotificationPrefs();
   const emailEvents = { ...base.email.events };
-  const slackEvents = { ...base.slack.events };
+  const jiraEvents = { ...base.jira.events };
   for (const event of NOTIFICATION_EVENTS) {
     emailEvents[event as NotificationEvent] = form.get(`email:${event}`) === "on";
-    slackEvents[event as NotificationEvent] = form.get(`slack:${event}`) === "on";
+    jiraEvents[event as NotificationEvent] = form.get(`jira:${event}`) === "on";
   }
   const prefs = NotificationPrefs.parse({
     email: { enabled: form.get("emailEnabled") === "on", events: emailEvents },
-    slack: { enabled: form.get("slackEnabled") === "on", events: slackEvents },
+    jira: { enabled: form.get("jiraEnabled") === "on", events: jiraEvents },
   });
   const res = await apiSend(
     "PUT",

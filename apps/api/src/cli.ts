@@ -6,6 +6,7 @@ import { z } from "zod";
 import { issueSetupToken, normalizeEmail } from "./auth/service";
 import { createPrisma, type Db } from "./db";
 import { loadCliEnv } from "./env";
+import { platformOrgId } from "./orgs/platform";
 
 const USAGE = `Usage:
   create-admin --email <email> [--name <name>]
@@ -45,7 +46,13 @@ async function main(): Promise<number> {
     }
   }
   try {
+    // The CLI works in the platform org (Ulix Digital) only (A199).
+    const orgId = await platformOrgId(db);
     const existing = await db.user.findUnique({ where: { email: email.data } });
+    if (existing && existing.orgId !== orgId) {
+      console.error(`${email.data} belongs to another company; nothing to do.`);
+      return 1;
+    }
     if (existing?.passwordHash) {
       console.error(`${email.data} has already set a password; nothing to do.`);
       return 1;
@@ -53,12 +60,13 @@ async function main(): Promise<number> {
     const user =
       existing ??
       (await db.user.create({
-        data: { email: email.data, name: values.name ?? null, role: "ADMIN" },
+        data: { orgId, email: email.data, name: values.name ?? null, role: "ADMIN" },
       }));
     const now = new Date();
     const { token, expiresAt } = await issueSetupToken(db, user.id, env.SESSION_SECRET, now);
     await db.auditLog.create({
       data: {
+        orgId,
         action: existing ? "user.setup_link" : "user.create_admin",
         userId: user.id,
         siteIds: [],
@@ -80,8 +88,10 @@ async function main(): Promise<number> {
 
 /** Grant or revoke Super Admin (A134), with an audit row and an alert to the other Admins. */
 async function setSuperAdmin(db: Db, email: string, grant: boolean): Promise<number> {
+  const orgId = await platformOrgId(db);
   const user = await db.user.findUnique({ where: { email } });
-  if (!user || !user.active) {
+  // Only the platform org's users, as before companies existed (A199).
+  if (!user || !user.active || user.orgId !== orgId) {
     console.error(`${email} is not an active user.`);
     return 1;
   }
@@ -100,6 +110,7 @@ async function setSuperAdmin(db: Db, email: string, grant: boolean): Promise<num
   });
   await db.auditLog.create({
     data: {
+      orgId,
       action: grant ? "user.super_admin.grant" : "user.super_admin.revoke",
       userId: null,
       siteIds: [],
@@ -109,7 +120,12 @@ async function setSuperAdmin(db: Db, email: string, grant: boolean): Promise<num
     },
   });
   const others = await db.user.findMany({
-    where: { role: { in: ["SUPER_ADMIN", "ADMIN"] }, active: true, id: { not: user.id } },
+    where: {
+      orgId,
+      role: { in: ["SUPER_ADMIN", "ADMIN"] },
+      active: true,
+      id: { not: user.id },
+    },
     select: { id: true },
   });
   if (others.length > 0)

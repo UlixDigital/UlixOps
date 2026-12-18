@@ -1,5 +1,5 @@
 // Spec screen 5 tab + screen 13 (site-scoped): quick snapshots with restore.
-import { BackupList, can, isClientViewer, siteActionPermission } from "@ulixops/shared";
+import { BackupList, isClientViewer, siteActionPermission, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { ActionForm } from "@/components/action-form";
 import { NoAccess } from "@/components/no-access";
@@ -36,6 +36,14 @@ export default async function SnapshotsPage({
     return <NoAccess role={user.role} what="snapshots & backups" />;
   }
   const site = await loadSite((await params).id);
+  if (site.platform === "CUSTOM") {
+    return (
+      <Notice>
+        Snapshots use WP-CLI, so they are not available on a custom site. Files and uptime still
+        work.
+      </Notice>
+    );
+  }
   const env = pickEnvironment(site, (await searchParams).env);
   const blocked = remoteBlocker(site, env);
   const res = await apiGet(
@@ -43,8 +51,8 @@ export default async function SnapshotsPage({
     BackupList,
     await apiAuth(),
   );
-  const canCreate = !blocked && can(user.role, siteActionPermission("snapshot.create", env.kind));
-  const canRestore = !blocked && can(user.role, siteActionPermission("snapshot.restore", env.kind));
+  const canCreate = !blocked && canUser(user, siteActionPermission("snapshot.create", env.kind));
+  const canRestore = !blocked && canUser(user, siteActionPermission("snapshot.restore", env.kind));
 
   return (
     <div className="grid gap-4">
@@ -82,11 +90,10 @@ export default async function SnapshotsPage({
               action={createSnapshotAction}
               submitLabel="Take snapshot"
               pendingLabel="Taking snapshot…"
-              expectedMs={60_000}
               confirm={{
                 title: `Snapshot a plugin on ${ENV_LABELS[env.kind].toLowerCase()}?`,
                 description:
-                  "The live site is only read. The snapshot is stored encrypted on the hub and expires per the retention setting.",
+                  "The live site is only read. The snapshot is stored encrypted on Google Drive only (never on the hub) and is deleted from Drive when it expires per the retention setting. If Drive is not connected, the snapshot is refused.",
               }}
             >
               <input type="hidden" name="siteId" value={site.id} />
@@ -172,7 +179,6 @@ export default async function SnapshotsPage({
                         submitLabel="Restore"
                         variant="outline"
                         pendingLabel="Restoring…"
-                        expectedMs={60_000}
                         confirm={{
                           title: `Restore ${b.pluginName} on ${ENV_LABELS[env.kind].toLowerCase()}?`,
                           description: b.includesDb

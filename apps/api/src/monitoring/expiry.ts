@@ -2,6 +2,7 @@
 // site's certificate (TLS handshake) and the domain's expiry (registry RDAP); this module stores
 // the latest result, alerts once per threshold (30/14/7/3/1 days, expired), and checks every
 // site daily. Read-only on the sites, so the daily run is not an approval-gated bulk action.
+import { scheduledOrgWhere } from "../orgs/settings";
 import { startDueAutoUpdates } from "../autoupdates/service";
 import { dnsSyncDue, readDnsStatus, syncDns } from "../dns/service";
 import { collectDueErrorLogs } from "../errorlog/service";
@@ -135,7 +136,12 @@ async function runExpiry(deps: ExpiryDeps, actor: Actor, siteId?: string): Promi
   const started = now();
   const full = siteId === undefined;
   const envs: EnvRow[] = await db.siteEnvironment.findMany({
-    where: { site: { archived: false, ...(siteId ? { id: siteId } : {}) } },
+    where: {
+      site: {
+        archived: false,
+        ...(siteId ? { id: siteId } : { org: scheduledOrgWhere(started) }),
+      },
+    },
     include: { site: { select: { id: true, name: true } }, sslCertificate: true },
   });
   const previous = full ? await readExpiryStatus(db) : null;
@@ -187,22 +193,33 @@ async function runExpiry(deps: ExpiryDeps, actor: Actor, siteId?: string): Promi
   // Domains first (one row per registered domain, with every site on it), so certificates can
   // point at them.
   const domainOf = new Map<string, string | null>();
-  const byDomain = new Map<string, { result: DomainCheckResult; siteIds: Set<string> }>();
+  // One row per company and domain (A230): companies on the same domain never share a row.
+  const byDomain = new Map<
+    string,
+    { orgId: string; name: string; result: DomainCheckResult; siteIds: Set<string> }
+  >();
   for (const r of result.results) {
     if (!r.domain) continue;
     const name = domainNameFor(r.domain, r.host, envs);
     domainOf.set(r.host, name);
     if (!name) continue;
-    const entry = byDomain.get(name) ?? { result: r.domain, siteIds: new Set<string>() };
-    // A lookup that worked beats one that failed for another host of the same domain.
-    if (entry.result.status === "error" && r.domain.status !== "error") entry.result = r.domain;
-    for (const env of envs)
-      if (env.kind === "PRODUCTION" && expiryTargetOf(env.url)?.host === r.host)
-        entry.siteIds.add(env.site.id);
-    byDomain.set(name, entry);
+    for (const env of envs) {
+      if (expiryTargetOf(env.url)?.host !== r.host) continue;
+      const key = `${env.orgId}|${name}`;
+      const entry = byDomain.get(key) ?? {
+        orgId: env.orgId,
+        name,
+        result: r.domain,
+        siteIds: new Set<string>(),
+      };
+      // A lookup that worked beats one that failed for another host of the same domain.
+      if (entry.result.status === "error" && r.domain.status !== "error") entry.result = r.domain;
+      if (env.kind === "PRODUCTION") entry.siteIds.add(env.site.id);
+      byDomain.set(key, entry);
+    }
   }
-  for (const [name, { result: lookup, siteIds: ids }] of byDomain)
-    await storeDomain(deps, name, lookup, at, [...ids], summary);
+  for (const entry of byDomain.values())
+    await storeDomain(deps, entry.orgId, entry.name, entry.result, at, [...entry.siteIds], summary);
 
   for (const env of envs) {
     const target = expiryTargetOf(env.url);
@@ -372,6 +389,7 @@ function domainNameFor(result: DomainCheckResult, host: string, envs: EnvRow[]):
 
 async function storeDomain(
   deps: ExpiryDeps,
+  orgId: string,
   name: string,
   result: DomainCheckResult,
   at: Date,
@@ -380,7 +398,9 @@ async function storeDomain(
 ): Promise<void> {
   const { db } = deps;
   summary.domains++;
-  const prev = await db.domainRegistration.findUnique({ where: { domain: name } });
+  const prev = await db.domainRegistration.findUnique({
+    where: { orgId_domain: { orgId, domain: name } },
+  });
   // A failed lookup keeps the date we already had.
   const keepOld = result.status === "error";
   const data = {
@@ -395,8 +415,8 @@ async function storeDomain(
     error: result.error,
   };
   const row = await db.domainRegistration.upsert({
-    where: { domain: name },
-    create: { domain: name, ...data },
+    where: { orgId_domain: { orgId, domain: name } },
+    create: { orgId, domain: name, ...data },
     update: data,
   });
   await alertDomain(deps, row, at, summary, siteIds);
@@ -443,35 +463,48 @@ async function alertDomain(
       note: `The domain was renewed: registered until ${expires.toISOString().slice(0, 10)}`,
     });
   if (update)
-    await deps.db.domainRegistration.update({ where: { domain: row.domain }, data: update });
+    await deps.db.domainRegistration.update({
+      where: { orgId_domain: { orgId: row.orgId, domain: row.domain } },
+      data: update,
+    });
 }
 
-async function sitesOfDomain(db: Db, domain: string): Promise<{ id: string; name: string }[]> {
+async function sitesOfDomain(
+  db: Db,
+  domain: string,
+  siteScope: Prisma.SiteWhereInput = { archived: false },
+): Promise<{ id: string; name: string }[]> {
   const rows = await db.sslCertificate.findMany({
-    where: { domain, environment: { site: { archived: false } } },
+    where: { domain, environment: { site: { archived: false, ...siteScope } } },
     select: { environment: { select: { site: { select: { id: true, name: true } } } } },
   });
   const map = new Map(rows.map((r) => [r.environment.site.id, r.environment.site]));
   return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Admin-entered expiry for a domain whose registry publishes none; null clears it. */
+/** Admin-entered expiry for a domain whose registry publishes none; null clears it. Only a
+ * domain of one of the caller's sites (`siteScope`, A199); any other is "not found". */
 export async function setManualDomainExpiry(
   deps: ExpiryDeps,
   domain: string,
   date: string | null,
   actor: { userId: string; ip: string | null },
+  siteScope: Prisma.SiteWhereInput,
+  orgId: string,
 ): Promise<{ ok: boolean }> {
   const { db, now } = deps;
-  const row = await db.domainRegistration.findUnique({ where: { domain } });
+  const row = await db.domainRegistration.findUnique({
+    where: { orgId_domain: { orgId, domain } },
+  });
   if (!row) return { ok: false };
+  const sites = await sitesOfDomain(db, domain, siteScope);
+  if (sites.length === 0) return { ok: false };
   // End of that day (UTC): registrars renew or release during the day it's due.
   const manualExpiresAt = date ? new Date(`${date}T23:59:59.000Z`) : null;
   const updated = await db.domainRegistration.update({
-    where: { domain },
+    where: { orgId_domain: { orgId, domain } },
     data: { manualExpiresAt, manualSetById: manualExpiresAt ? actor.userId : null },
   });
-  const sites = await sitesOfDomain(db, domain);
   await audit(
     db,
     {
@@ -532,6 +565,7 @@ export async function domainViews(
   db: Db,
   certificates: CertificateView[],
   at: Date,
+  orgId: string,
 ): Promise<DomainView[]> {
   const sitesBy = new Map<string, Map<string, string>>();
   for (const c of certificates) {
@@ -541,7 +575,7 @@ export async function domainViews(
     sitesBy.set(c.domain, sites);
   }
   const rows = await db.domainRegistration.findMany({
-    where: { domain: { in: [...sitesBy.keys()] } },
+    where: { orgId, domain: { in: [...sitesBy.keys()] } },
     orderBy: { domain: "asc" },
   });
   return rows.map((row) => {

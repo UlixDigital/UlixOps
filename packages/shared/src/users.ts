@@ -3,6 +3,7 @@ import { z } from "zod";
 import { AssignableRole, Role, SuperAssignableRole } from "./auth";
 import { NotificationPrefs } from "./notifications";
 import { PasskeyView } from "./passkeys";
+import { Permission } from "./rbac";
 import { SiteTag } from "./sites";
 
 const id = z.string().regex(/^[a-z0-9]{1,64}$/);
@@ -34,6 +35,9 @@ export const UserSummary = z.object({
   lastLoginAt: iso.nullable(),
   createdAt: iso,
   activeSessions: z.number().int(),
+  /** Permissions an owner switched off for this person (access controller). */
+  blockedPermissions: z.array(Permission).default([]),
+  avatarVersion: z.number().int().nonnegative().default(0),
 });
 export type UserSummary = z.infer<typeof UserSummary>;
 
@@ -68,6 +72,15 @@ export const InviteUserRequest = z
     }
   });
 export const SetupLinkResponse = z.object({ setupLink: z.url(), expiresAt: iso });
+/** PUT /users/:id/access: the full list of permissions to block (empty = role defaults). */
+export const UserAccessRequest = z
+  .object({ blocked: z.array(Permission).max(64) })
+  .superRefine((body, ctx) => {
+    if (new Set(body.blocked).size !== body.blocked.length)
+      ctx.addIssue({ code: "custom", path: ["blocked"], message: "Duplicate permission" });
+  });
+export type UserAccessRequest = z.infer<typeof UserAccessRequest>;
+
 export const InviteUserResponse = SetupLinkResponse.extend({ user: UserSummary });
 
 export const UpdateUserRequest = z
@@ -104,6 +117,7 @@ export const AccountInfo = z.object({
     name: z.string().nullable(),
     role: Role,
     viewTag: z.string().nullable(),
+    avatarVersion: z.number().int().nonnegative().default(0),
   }),
   twoFactorEnabled: z.boolean(),
   sessions: z.array(SessionSummary),
@@ -134,6 +148,12 @@ export const Integration = z.object({
 });
 
 export const SettingsView = z.object({
+  /**
+   * True for Ulix Digital (A199): the IP allowlist and the integrations are hub-wide and only
+   * Ulix sees or changes them. A company sees only its own retention, health-check and
+   * notification settings.
+   */
+  platform: z.boolean(),
   ipAllowlist: IpAllowlistSetting,
   /** ALLOWED_IPS from the server environment: always allowed, edited only on the server. */
   envAllowedIps: z.array(z.string()),
@@ -153,7 +173,7 @@ export const SettingsView = z.object({
     checkErrorLog: z.boolean(),
     checkWpAdmin: z.boolean(),
   }),
-  /** Which events go to email / Slack (spec §6.8 / screen 19); in-app is always on. */
+  /** Which events go to email / Jira (spec §6.8 / screen 19); in-app is always on. */
   notificationPrefs: NotificationPrefs,
   integrations: z.array(Integration),
 });
@@ -171,3 +191,44 @@ export const SecurityAlertView = z.object({
 });
 export const AlertList = z.object({ alerts: z.array(SecurityAlertView) });
 export type SecurityAlertView = z.infer<typeof SecurityAlertView>;
+
+// ---- Profile pictures ---------------------------------------------------------------------
+
+/** Largest picture we store. The browser shrinks photos to a small square before uploading. */
+export const AVATAR_MAX_BYTES = 256 * 1024;
+export const AVATAR_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type AvatarType = (typeof AVATAR_TYPES)[number];
+
+/**
+ * Which image format these bytes really are, from their first bytes (never from a file name or
+ * the declared type). SVG and everything else is refused: only formats that can't carry script.
+ */
+export function sniffAvatarType(bytes: Uint8Array): AvatarType | null {
+  const b = (i: number) => bytes[i] ?? -1;
+  if (
+    bytes.length > 8 &&
+    b(0) === 0x89 &&
+    b(1) === 0x50 &&
+    b(2) === 0x4e &&
+    b(3) === 0x47 &&
+    b(4) === 0x0d &&
+    b(5) === 0x0a &&
+    b(6) === 0x1a &&
+    b(7) === 0x0a
+  )
+    return "image/png";
+  if (bytes.length > 3 && b(0) === 0xff && b(1) === 0xd8 && b(2) === 0xff) return "image/jpeg";
+  if (
+    bytes.length > 12 &&
+    b(0) === 0x52 && // R
+    b(1) === 0x49 && // I
+    b(2) === 0x46 && // F
+    b(3) === 0x46 && // F
+    b(8) === 0x57 && // W
+    b(9) === 0x45 && // E
+    b(10) === 0x42 && // B
+    b(11) === 0x50 // P
+  )
+    return "image/webp";
+  return null;
+}

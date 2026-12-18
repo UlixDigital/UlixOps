@@ -1,22 +1,20 @@
 // Spec screen 7: upload a plugin version.
-import { can } from "@ulixops/shared";
+import { canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
-import Link from "next/link";
 import { NoAccess } from "@/components/no-access";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { requireSession } from "@/lib/auth";
 import { UploadForm } from "./upload-form";
+import { BackLink } from "@/components/back-link";
 
 export const metadata: Metadata = { title: "Upload plugin version · UlixOps" };
 
 export default async function UploadPluginPage() {
   const { user } = await requireSession();
-  if (!can(user.role, "plugins.upload")) return <NoAccess role={user.role} what="plugin uploads" />;
+  if (!canUser(user, "plugins.upload")) return <NoAccess role={user.role} what="plugin uploads" />;
   return (
     <div className="grid max-w-3xl gap-4">
-      <Link href="/plugins" className="text-sm text-muted-foreground hover:text-foreground">
-        ← Plugins
-      </Link>
+      <BackLink href="/plugins">Plugins</BackLink>
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Upload plugin version</CardTitle>

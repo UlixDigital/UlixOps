@@ -53,7 +53,11 @@ const columns: ColumnDef<SiteView>[] = [
       </span>
     ),
   },
-  { id: "wp", header: "WordPress", accessorFn: (s) => production(s)?.wpVersion ?? "—" },
+  {
+    id: "wp",
+    header: "WordPress",
+    accessorFn: (s) => (s.platform === "CUSTOM" ? "Custom" : (production(s)?.wpVersion ?? "—")),
+  },
   {
     id: "php",
     header: "PHP",
@@ -85,6 +89,7 @@ const columns: ColumnDef<SiteView>[] = [
     header: "Updates",
     // Sorts sites with updates first; sites never read sort last.
     accessorFn: (s) => {
+      if (s.platform === "CUSTOM") return -1;
       const inv = production(s)?.inventory;
       return inv ? inv.pluginUpdates + inv.themeUpdates + (inv.coreUpdateVersion ? 1 : 0) : -1;
     },

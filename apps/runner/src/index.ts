@@ -1,4 +1,6 @@
 import {
+  DNS_JOB_TYPES,
+  DNS_QUEUE,
   MONITOR_JOB_TYPES,
   MONITOR_QUEUE,
   REMOTE_QUEUE,
@@ -13,7 +15,6 @@ import { handleJob } from "./jobs";
 import { PluginStoreReader } from "./plugin-store";
 import { redact } from "./redact";
 import { SealKeys } from "./sealed";
-import { SnapshotStore } from "./snapshot-store";
 import { FilesSessionPool } from "./files-pool";
 import { ssh2Connector } from "./ssh";
 import { InfisicalVault } from "./vault";
@@ -31,10 +32,6 @@ const vault = new InfisicalVault({
   environment: env.INFISICAL_ENVIRONMENT,
   secretPath: env.INFISICAL_SECRET_PATH,
 });
-const snapshots = {
-  store: new SnapshotStore(env.SNAPSHOT_STORE_DIR),
-  encryptionKey: env.SNAPSHOT_ENCRYPTION_KEY,
-};
 const plugins = new PluginStoreReader(env.PLUGIN_STORE_DIR);
 // Private half stays in this process's memory; a restart makes a new pair (A133).
 const seal = new SealKeys();
@@ -48,7 +45,6 @@ const deps = {
   vault,
   ssh: ssh2Connector,
   filesPool,
-  snapshots,
   plugins,
   seal,
   scanWorkDir: env.SCAN_WORK_DIR,
@@ -94,10 +90,18 @@ const visualWorker = new Worker(VISUAL_QUEUE, (job) => runJob(job, VISUAL_JOB_TY
   lockDuration: 10 * 60_000,
 });
 
+// Cloudflare API calls: own queue so a DNS refresh never waits behind uptime sweeps (A208).
+const dnsConnection = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
+const dnsWorker = new Worker(DNS_QUEUE, (job) => runJob(job, DNS_JOB_TYPES), {
+  connection: dnsConnection,
+  concurrency: 1,
+});
+
 for (const [w, name] of [
   [worker, REMOTE_QUEUE],
   [monitorWorker, MONITOR_QUEUE],
   [visualWorker, VISUAL_QUEUE],
+  [dnsWorker, DNS_QUEUE],
 ] as const) {
   w.on("ready", () => console.log(`runner: consuming "${name}"`));
   w.on("failed", (job, err) => {
@@ -109,9 +113,19 @@ for (const [w, name] of [
 
 async function shutdown(signal: NodeJS.Signals) {
   console.log(`runner: ${signal} received, finishing active jobs`);
-  await Promise.all([worker.close(), monitorWorker.close(), visualWorker.close()]);
+  await Promise.all([
+    worker.close(),
+    monitorWorker.close(),
+    visualWorker.close(),
+    dnsWorker.close(),
+  ]);
   filesPool.closeAll();
-  await Promise.all([connection.quit(), monitorConnection.quit(), visualConnection.quit()]);
+  await Promise.all([
+    connection.quit(),
+    monitorConnection.quit(),
+    visualConnection.quit(),
+    dnsConnection.quit(),
+  ]);
   process.exit(0);
 }
 

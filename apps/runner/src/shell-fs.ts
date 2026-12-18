@@ -1,5 +1,6 @@
 // File transfer over SSH exec when the SFTP subsystem is unavailable (WP Engine SSH Gateway, A99).
 // Uses path-validated argv only: test/mkdir/mv/rm/cat/head/tail/dd/tar — never a free-form shell string.
+import { hasDotDotSegment } from "./path-safety";
 import type { Client } from "ssh2";
 import {
   MAX_SFTP_FILE_BYTES,
@@ -105,15 +106,13 @@ export class ShellFs implements SftpSession {
     if (parsed.length > 0 || /\btotal\s+0\b/i.test(listed.stdout)) return parsed;
     const namesOnly = await this.execText(["/bin/ls", "-1A", "--color=never", "--", path]);
     const names =
-      namesOnly.exitCode === 0
-        ? namesOnly
-        : await this.execText(["/bin/ls", "-1A", "--", path]);
+      namesOnly.exitCode === 0 ? namesOnly : await this.execText(["/bin/ls", "-1A", "--", path]);
     if (names.exitCode !== 0) throw new Error(names.stderr || `ls exit ${names.exitCode}`);
     const out: SftpDirEntry[] = [];
     for (const raw of names.stdout.split("\n")) {
       const name = cleanListingName(raw);
       if (!name) continue;
-      if (name.includes("..") || name.includes("/") || name.includes("\0"))
+      if (name.includes("/") || name.includes("\0"))
         throw new Error(`Refused remote name: ${name}`);
       out.push({ name, isDirectory: false, isFile: true, size: 0, mtime: null });
     }
@@ -253,7 +252,7 @@ const BLOCK_SLACK = 64_000;
 function safePath(remotePath: string): string {
   if (
     !remotePath.startsWith("/") ||
-    remotePath.includes("..") ||
+    hasDotDotSegment(remotePath) ||
     remotePath.includes("\0") ||
     /[\s;|&$`<>"'\\]/.test(remotePath)
   ) {
@@ -264,8 +263,11 @@ function safePath(remotePath: string): string {
 
 /** Strip ANSI colour and CR so aliased/coloured ls output still yields real names. */
 function cleanListingName(line: string): string {
+  const esc = String.fromCharCode(27);
   return line
-    .replace(/\u001b\[[0-9;]*m/g, "")
+    .split(esc)
+    .map((part, i) => (i === 0 ? part : part.replace(/^\[[0-9;]*m/, "")))
+    .join("")
     .replace(/\r/g, "")
     .trim();
 }
@@ -279,17 +281,16 @@ export function parseLsLong(stdout: string): SftpDirEntry[] {
   // perm links owner group size [mtime-or-date…] name
   // With --time-style=+%s, mtime is one integer field; without it, date can be 2–3 fields —
   // so take size as field 5 and name as everything after the last size match via regex.
-  const epochLine =
-    /^([dl\-])\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\d+)\s+(\S.*)$/;
+  const epochLine = /^([dl-])\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\d+)\s+(\S.*)$/;
   const dateLine =
-    /^([dl\-])\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(?:\d{4}|\d{1,2}:\d{2})\s+(\S.*)$/;
+    /^([dl-])\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(?:\d{4}|\d{1,2}:\d{2})\s+(\S.*)$/;
   for (const raw of stdout.split("\n")) {
     const line = cleanListingName(raw);
     if (!line || line.startsWith("total ")) continue;
-    let kindChar = "";
-    let size = 0;
+    let kindChar: string;
+    let size: number;
     let mtime: number | null = null;
-    let name = "";
+    let name: string;
     const withEpoch = epochLine.exec(line);
     if (withEpoch) {
       kindChar = withEpoch[1] ?? "";
@@ -305,8 +306,7 @@ export function parseLsLong(stdout: string): SftpDirEntry[] {
     }
     name = name.replace(/ -> .*$/, ""); // symlink target
     if (!name || name === "." || name === "..") continue;
-    if (name.includes("/") || name.includes("\0") || name.includes(".."))
-      throw new Error(`Refused remote name: ${name}`);
+    if (name.includes("/") || name.includes("\0")) throw new Error(`Refused remote name: ${name}`);
     const isDirectory = kindChar === "d";
     const isFile = kindChar === "-";
     out.push({

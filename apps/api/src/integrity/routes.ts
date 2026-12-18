@@ -12,7 +12,7 @@ import {
 import { Router } from "express";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
 import { emailsOf, readSchedule } from "../malware/service";
-import { activeSiteWhereForUser, canAccessSite } from "../sites/access";
+import { activeSiteWhereForUser, canAccessSite, siteWhereForUser } from "../sites/access";
 import {
   checkInclude,
   checkViews,
@@ -36,7 +36,7 @@ export function siteIntegrityRouter(deps: IntegrityDeps): Router {
     }
     await expireStaleChecks(db, now());
     const rows = await db.integrityCheck.findMany({
-      where: { environment: { siteId: id.data } },
+      where: { environment: { siteId: id.data, site: siteWhereForUser(sessionOf(req).user) } },
       orderBy: { startedAt: "desc" },
       take: 10,
       include: checkInclude(true),
@@ -54,7 +54,11 @@ export function siteIntegrityRouter(deps: IntegrityDeps): Router {
       const env =
         id.success && kind.success
           ? await db.siteEnvironment.findFirst({
-              where: { siteId: id.data, kind: kind.data },
+              where: {
+                siteId: id.data,
+                kind: kind.data,
+                site: siteWhereForUser(sessionOf(req).user),
+              },
               include: { site: { select: { id: true, name: true, archived: true } } },
             })
           : null;
@@ -92,7 +96,7 @@ export function integrityRouter(deps: IntegrityDeps): Router {
     await expireStaleChecks(db, now());
     const siteScope = activeSiteWhereForUser(sessionOf(req).user);
     const [schedule, envs] = await Promise.all([
-      readSchedule(db),
+      readSchedule(db, sessionOf(req).user.orgId),
       db.siteEnvironment.findMany({
         where: { site: siteScope },
         include: { site: { select: { id: true, name: true } } },
@@ -159,10 +163,16 @@ export function integrityRouter(deps: IntegrityDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const done = await markChangeSafe(deps, id.data, body.data.reason, {
-      userId: sessionOf(req).user.id,
-      ip: clientIpOf(req),
-    });
+    const done = await markChangeSafe(
+      deps,
+      id.data,
+      siteWhereForUser(sessionOf(req).user),
+      body.data.reason,
+      {
+        userId: sessionOf(req).user.id,
+        ip: clientIpOf(req),
+      },
+    );
     res.status(done.ok ? 200 : 404).json(done.ok ? { ok: true } : { error: "not_found" });
   });
 
@@ -172,7 +182,7 @@ export function integrityRouter(deps: IntegrityDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const done = await removeChangeRule(deps, id.data, {
+    const done = await removeChangeRule(deps, id.data, siteWhereForUser(sessionOf(req).user), {
       userId: sessionOf(req).user.id,
       ip: clientIpOf(req),
     });

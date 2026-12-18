@@ -7,7 +7,7 @@ export function Spinner({ className, label }: { className?: string; label?: stri
     <Loader2
       aria-hidden={label ? undefined : true}
       aria-label={label}
-      className={cn("size-5 animate-spin text-primary", className)}
+      className={cn("size-5 text-primary motion-safe:animate-spin", className)}
     />
   );
 }

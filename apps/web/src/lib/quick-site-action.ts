@@ -2,7 +2,7 @@ import "server-only";
 // One-site quick action used by /api/sites/quick-action (A119). Kept off Server Actions so a
 // mid-run deploy cannot invalidate hashed action IDs mid-batch.
 import {
-  can,
+  canUser,
   EnvKind,
   HealthCheckResponse,
   InventoryRefreshResponse,
@@ -35,9 +35,11 @@ export type QuickSiteActionResult = {
   detail: string;
 };
 
-export function quickActionAllowed(role: RoleName, action: QuickActionKind): boolean {
-  if (action === "test") return can(role, "sites.manage");
-  return can(role, "sites.refresh");
+export function quickActionAllowed(
+  user: { role: RoleName; blockedPermissions?: readonly string[] | undefined },
+  action: QuickActionKind,
+): boolean {
+  return canUser(user, action === "test" ? "sites.manage" : "sites.refresh");
 }
 
 /** Runs one existing API op for one site environment. Never throws. */

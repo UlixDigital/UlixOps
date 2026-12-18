@@ -1,9 +1,9 @@
-import { AuditPage, can } from "@ulixops/shared";
+import { AuditPage, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { NoAccess } from "@/components/no-access";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Notice } from "@/components/ui/notice";
@@ -22,7 +22,7 @@ export default async function AuditLogPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { user } = await requireSession();
-  if (!can(user.role, "audit.view")) return <NoAccess role={user.role} what="the audit log" />;
+  if (!canUser(user, "audit.view")) return <NoAccess role={user.role} what="the audit log" />;
 
   const params = await searchParams;
   const filters: Filters = {};
@@ -53,7 +53,7 @@ export default async function AuditLogPage({
         </div>
         <a
           href={`/audit/export?${new URLSearchParams(activeFilters)}`}
-          className="inline-flex h-9 items-center gap-2 rounded-md border px-3 text-sm hover:bg-accent"
+          className={buttonVariants()}
           download
         >
           Export CSV
@@ -62,7 +62,7 @@ export default async function AuditLogPage({
 
       <form
         method="get"
-        className="grid items-end gap-3 rounded-lg border p-4 sm:grid-cols-3 lg:grid-cols-6"
+        className="grid items-start gap-3 rounded-lg border p-4 sm:grid-cols-3 lg:grid-cols-6"
       >
         <div className="grid gap-1.5">
           <Label htmlFor="action">Action starts with</Label>
@@ -70,7 +70,16 @@ export default async function AuditLogPage({
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="email">User email</Label>
-          <Input id="email" name="email" type="email" defaultValue={filters.email} />
+          <Input
+            id="email"
+            name="email"
+            type="email"
+            autoComplete="off"
+            data-1p-ignore
+            data-lpignore="true"
+            data-bwignore
+            defaultValue={filters.email}
+          />
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="result">Result</Label>
@@ -84,12 +93,10 @@ export default async function AuditLogPage({
           <Label htmlFor="to">To (UTC)</Label>
           <Input id="to" name="to" type="date" defaultValue={filters.to} />
         </div>
-        <div className="flex gap-2">
+        {/* Same top offset as a label (14px) plus its gap (6px), so the buttons sit level with the inputs. */}
+        <div className="flex gap-2 lg:mt-5">
           <Button type="submit">Filter</Button>
-          <Link
-            href="/audit"
-            className="inline-flex h-9 items-center rounded-md px-3 text-sm text-muted-foreground hover:text-foreground"
-          >
+          <Link href="/audit" className={buttonVariants({ variant: "outline" })}>
             Clear
           </Link>
         </div>

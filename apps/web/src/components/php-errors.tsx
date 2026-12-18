@@ -68,7 +68,9 @@ export function ErrorGroupList({ groups }: { groups: ErrorGroup[] }) {
               </span>
             )}
           </div>
-          <p className="font-mono text-xs [overflow-wrap:anywhere]">{g.message}</p>
+          <p className="line-clamp-2 font-mono text-xs [overflow-wrap:anywhere]" title={g.message}>
+            {g.message}
+          </p>
           {g.file && (
             <p className="font-mono text-[11px] [overflow-wrap:anywhere] text-muted-foreground">
               {g.file}

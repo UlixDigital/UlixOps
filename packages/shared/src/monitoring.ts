@@ -97,9 +97,12 @@ export function daysLeft(expiresAt: string | Date, now: Date): number {
   return Math.floor((t - now.getTime()) / DAY_MS);
 }
 
-/** The tightest threshold reached, or null when more than 30 days are left. */
+/**
+ * The tightest threshold reached, or null when more than 30 days are left. Already expired is
+ * its own level (-1), so "expires today" (0) and "expired" each alert once (A225).
+ */
 export function alertLevel(days: number): number | null {
-  if (days < 0) return 0;
+  if (days < 0) return -1;
   let level: number | null = null;
   for (const t of EXPIRY_ALERT_DAYS) if (days <= t) level = t;
   return level;
@@ -259,8 +262,13 @@ export type SetDomainExpiry = z.infer<typeof SetDomainExpiry>;
 // Every few minutes the runner fetches each production homepage; two failed checks in a row
 // open an incident ("down"), the next good check closes it ("up").
 
-/** How often every monitored site is checked. */
-export const UPTIME_INTERVAL_MS = 5 * 60_000;
+/** How often every monitored site is checked (A207: live, once a minute). */
+export const UPTIME_INTERVAL_MS = 60_000;
+export const UPTIME_INTERVAL_MINUTES = UPTIME_INTERVAL_MS / 60_000;
+
+export function uptimeEveryLabel(minutes = UPTIME_INTERVAL_MINUTES): string {
+  return minutes <= 1 ? "every minute" : `every ${minutes} minutes`;
+}
 /** Failed checks in a row before a site counts as down (each check already retries once). */
 export const UPTIME_DOWN_AFTER = 2;
 /** Probe samples are kept this long (uptime % up to 30 days). */
@@ -332,7 +340,8 @@ export function nextUptimeState(
  * as 100%); null without checks. */
 export function uptimePercent(checks: number, failed: number): number | null {
   if (checks <= 0) return null;
-  return Math.floor(((checks - failed) / checks) * 10_000) / 100;
+  // Integer arithmetic first: (c - x) / c * 10000 loses a hundredth to float error (56.99 for 57).
+  return Math.floor(((checks - failed) * 10_000) / checks) / 100;
 }
 
 export const UptimeStateName = z.enum(["up", "down", "paused", "unknown"]);

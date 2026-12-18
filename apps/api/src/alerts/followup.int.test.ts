@@ -63,7 +63,7 @@ describe.runIf(TEST_DATABASE_URL)("alert follow-up (Postgres)", () => {
       db,
       now,
       mailer: null,
-      slack: null,
+      jira: null,
       publicUrl: "http://localhost:3000",
     }) as Required<SecurityNotifier>;
     app = createApp({ auth, db, now, notifier, sessionSecret: SECRET });
@@ -163,6 +163,85 @@ describe.runIf(TEST_DATABASE_URL)("alert follow-up (Postgres)", () => {
       "alert.resolve:success",
       "alert.resolve:success",
     ]);
+  });
+
+  it("counts repeats under an open Jira task instead of announcing them again (A239)", async () => {
+    const boss = await make("SUPER_ADMIN", "boss@example.test");
+    const ana = await make("ADMIN", "ana@example.test");
+    await malware();
+    const first = (await as(ana.token).get("/notifications").expect(200)).body.notifications;
+    expect(first).toHaveLength(1);
+    const alertId = first[0].alert.id as string;
+
+    // Without a Jira task a repeat is announced as before.
+    later(5);
+    await malware();
+    expect(await db.notification.count({ where: { alertId } })).toBe(4);
+
+    // Someone opens the task: a repeat only counts, nothing new is announced.
+    await db.alert.update({ where: { id: alertId }, data: { jiraKey: "ULXS-7" } });
+    later(5);
+    await malware();
+    later(5);
+    await malware();
+    expect(await db.notification.count({ where: { alertId } })).toBe(4);
+    expect(await db.alert.count()).toBe(1);
+    const list = (await as(ana.token).get("/notifications").expect(200)).body;
+    expect(list.notifications).toHaveLength(2);
+    expect(list.notifications[0].alert).toMatchObject({ occurrences: 4, jiraKey: "ULXS-7" });
+
+    // The clean check closes it; the problem returning while the task is still open reuses it.
+    later(10);
+    await notifier.notify({
+      kind: "uptime.up",
+      title: "unrelated",
+      body: "x",
+      severity: "info",
+      siteIds: ["site2"],
+    });
+    await db.alert.update({
+      where: { id: alertId },
+      data: { status: "AUTO_CLEARED", closedAt: NOW, resolution: null },
+    });
+    later(10);
+    await malware();
+    expect(await db.alert.count({ where: { kind: "malware.found" } })).toBe(1);
+    expect(await db.notification.count({ where: { alertId } })).toBe(4);
+    expect(await db.alert.findUniqueOrThrow({ where: { id: alertId } })).toMatchObject({
+      status: "OPEN",
+      occurrences: 5,
+      reopenCount: 1,
+      jiraKey: "ULXS-7",
+      closedAt: null,
+    });
+    const types = (await db.alertEvent.findMany({ where: { alertId } })).map((e) => e.type);
+    expect(types).toContain("REOPENED");
+
+    // Once the task is Done in Jira, the same problem is a new alert again.
+    await db.alert.update({
+      where: { id: alertId },
+      data: { status: "VERIFIED", closedAt: NOW, jiraStatusCategory: "done" },
+    });
+    later(10);
+    await malware();
+    expect(await db.alert.count({ where: { kind: "malware.found" } })).toBe(2);
+    expect(boss.token).toBeTruthy();
+  });
+
+  it("announces a repeat after a reported fix even when a Jira task is open (A239)", async () => {
+    const ana = await make("ADMIN", "ana@example.test");
+    await make("SUPER_ADMIN", "boss@example.test");
+    await malware();
+    const n = (await as(ana.token).get("/notifications").expect(200)).body.notifications[0];
+    const alertId = n.alert.id as string;
+    await as(ana.token).post(`/notifications/alerts/${alertId}/acknowledge`).expect(200);
+    await db.alert.update({ where: { id: alertId }, data: { jiraKey: "ULXS-8" } });
+    later(5);
+    await as(ana.token).post(`/notifications/alerts/${alertId}/resolve`, fix()).expect(200);
+    later(5);
+    await malware();
+    expect(await db.notification.count({ where: { alertId } })).toBe(4);
+    expect((await db.alert.findUniqueOrThrow({ where: { id: alertId } })).status).toBe("OPEN");
   });
 
   it("needs a Super Admin to confirm fixes the hub can't re-check", async () => {

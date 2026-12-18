@@ -2,6 +2,7 @@
 import {
   CreateDeploymentRequest,
   deploymentNeedsApproval,
+  SINGLE_DEPLOY_BURST,
   RecordId,
   type CreateDeploymentResponse,
   type DeploymentList,
@@ -93,6 +94,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
 
   async function load(
     res: Response,
+    orgId: string,
     idRaw: string | undefined,
   ): Promise<
     | (Deployment & {
@@ -106,7 +108,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
       res.status(404).json({ error: "not_found" });
       return null;
     }
-    const row = await db.deployment.findUnique({ where: { id: id.data }, include });
+    const row = await db.deployment.findFirst({ where: { id: id.data, orgId }, include });
     if (!row) {
       res.status(404).json({ error: "not_found" });
       return null;
@@ -122,7 +124,10 @@ export function deploymentsRouter(deps: DeployDeps): Router {
     }
     const { siteId, limit } = query.data;
     const rows = await db.deployment.findMany({
-      where: siteId ? { targets: { some: { siteId } } } : {},
+      where: {
+        orgId: sessionOf(req).user.orgId,
+        ...(siteId ? { targets: { some: { siteId } } } : {}),
+      },
       orderBy: { createdAt: "desc" },
       take: limit,
       include,
@@ -133,7 +138,11 @@ export function deploymentsRouter(deps: DeployDeps): Router {
   });
 
   router.get("/:id", canView, async (req, res) => {
-    const row = await load(res, typeof req.params.id === "string" ? req.params.id : undefined);
+    const row = await load(
+      res,
+      sessionOf(req).user.orgId,
+      typeof req.params.id === "string" ? req.params.id : undefined,
+    );
     if (!row) return;
     res.json({ deployment: await deploymentView(row) });
   });
@@ -146,14 +155,21 @@ export function deploymentsRouter(deps: DeployDeps): Router {
     }
     const { user } = sessionOf(req);
     const productionCount = body.data.siteIds.length;
-    const needsApproval = deploymentNeedsApproval(productionCount);
+    const recentByPerson = await db.deployment.count({
+      where: {
+        orgId: user.orgId,
+        requestedById: user.id,
+        createdAt: { gte: new Date(now().getTime() - SINGLE_DEPLOY_BURST.windowMs) },
+      },
+    });
+    const needsApproval = deploymentNeedsApproval(productionCount, recentByPerson);
     const createPerm = needsApproval ? "deploy.bulk.request" : "deploy.single";
     if (!(await permitted(req, res, createPerm, deps))) return;
 
     const version = await db.pluginVersion.findFirst({
       where: {
         version: body.data.version,
-        plugin: { slug: body.data.pluginSlug },
+        plugin: { orgId: user.orgId, slug: body.data.pluginSlug },
       },
       include: { plugin: true },
     });
@@ -163,7 +179,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
     }
 
     const sites = await db.site.findMany({
-      where: { id: { in: body.data.siteIds }, archived: false },
+      where: { id: { in: body.data.siteIds }, archived: false, orgId: user.orgId },
       include: { environments: true },
     });
     if (sites.length !== body.data.siteIds.length) {
@@ -214,6 +230,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
 
     const deployment = await db.deployment.create({
       data: {
+        orgId: user.orgId,
         pluginVersionId: version.id,
         requestedById: user.id,
         stagingFirst: body.data.stagingFirst,
@@ -231,6 +248,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
     if (needsApproval && firstSiteId) {
       const approval = await db.approvalRequest.create({
         data: {
+          orgId: user.orgId,
           action: "deploy.bulk",
           payload: {
             siteId: firstSiteId,
@@ -341,7 +359,11 @@ export function deploymentsRouter(deps: DeployDeps): Router {
       return;
     }
     const updated = await db.deployment.updateMany({
-      where: { id: id.data, status: { in: ["QUEUED", "RUNNING"] } },
+      where: {
+        id: id.data,
+        orgId: sessionOf(req).user.orgId,
+        status: { in: ["QUEUED", "RUNNING"] },
+      },
       data: { status: "PAUSED" },
     });
     if (updated.count !== 1) {
@@ -374,7 +396,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
       return;
     }
     const updated = await db.deployment.updateMany({
-      where: { id: id.data, status: "PAUSED" },
+      where: { id: id.data, orgId: sessionOf(req).user.orgId, status: "PAUSED" },
       data: { status: "QUEUED" },
     });
     if (updated.count !== 1) {
@@ -410,6 +432,7 @@ export function deploymentsRouter(deps: DeployDeps): Router {
     const updated = await db.deployment.updateMany({
       where: {
         id: id.data,
+        orgId: sessionOf(req).user.orgId,
         status: { in: ["QUEUED", "RUNNING", "PAUSED", "PENDING_APPROVAL"] },
       },
       data: { status: "CANCELLED", finishedAt: now() },

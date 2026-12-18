@@ -3,45 +3,38 @@
 // the idle timeout) and marks a notification "seen" only when the user actually looks: opening
 // the bell, clicking a popup, or visiting the Notifications page. A popup that appears on an
 // unattended screen is not counted as seen.
-import {
-  NotificationList,
-  type NotificationView,
-  NOTIFICATION_EVENT_LABELS,
-} from "@ulixops/shared";
+import { NotificationList, NOTIFICATION_EVENT_LABELS } from "@ulixops/shared";
 import { AlertTriangle, Bell, CircleAlert, X } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, useTransition } from "react";
-import {
-  acknowledgeAlertAction,
-  markReadAction,
-  markSeenAction,
-} from "@/app/(app)/notifications/actions";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { markReadAction, markSeenAction } from "@/app/(app)/notifications/actions";
 import { AlertStatusBadge, SEVERITY_BADGE } from "@/components/alert-status";
 import { timeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { announceUnread } from "./unread";
 
 const POLL_MS = 30_000;
 const MAX_POPUPS = 3;
 /** Warnings fade after this; critical popups stay until the user acts. */
 const WARNING_POPUP_MS = 12_000;
 
-function canTake(n: NotificationView): boolean {
-  const a = n.alert;
-  if (!a?.actionable || a.ownerIsMe) return false;
-  if (n.kind === "approval.requested") return false;
-  return a.status === "OPEN" || a.status === "ACKNOWLEDGED";
+/** Where a notification lives on the Notifications page: issues on the first tab, updates on the second. */
+function notificationHref(n: { id: string; alert?: { actionable: boolean } | null }): string {
+  return `/notifications${n.alert?.actionable ? "" : "?tab=updates"}#n-${n.id}`;
 }
 
 export function NotificationBell({ initial }: { initial: NotificationList | null }) {
-  const router = useRouter();
   const [data, setData] = useState<NotificationList | null>(initial);
   const [open, setOpen] = useState(false);
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
-  const [error, setError] = useState<string | null>(null);
-  const [pending, startTransition] = useTransition();
   const root = useRef<HTMLDivElement>(null);
   const stopped = useRef(false);
+  // Alerts already waiting when the page loaded live in the bell (with their count); only ones
+  // that arrive while someone is working pop up. Otherwise every reload would stack old
+  // warnings over the page.
+  const [known] = useState<Set<string>>(
+    () => new Set((initial?.notifications ?? []).map((n) => n.id)),
+  );
 
   // A navigation re-renders the layout with fresh server data.
   useEffect(() => setData(initial), [initial]);
@@ -76,6 +69,7 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
 
   const items = data?.notifications ?? [];
   const unread = data?.unreadCount ?? 0;
+  useEffect(() => announceUnread(unread), [unread]);
 
   const seen = useCallback((ids: string[]) => {
     if (ids.length === 0) return;
@@ -113,14 +107,11 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const popups = open
-    ? []
-    : items
-        .filter((n) => !n.seenAt && n.severity !== "info" && !hidden.has(n.id))
-        .slice(0, MAX_POPUPS);
-  const morePopups =
-    items.filter((n) => !n.seenAt && n.severity !== "info" && !hidden.has(n.id)).length -
-    popups.length;
+  const fresh = items.filter(
+    (n) => !n.seenAt && n.severity !== "info" && !hidden.has(n.id) && !known.has(n.id),
+  );
+  const popups = open ? [] : fresh.slice(0, MAX_POPUPS);
+  const morePopups = fresh.length - popups.length;
 
   // Warnings fade on their own (still unseen); critical ones wait for the user.
   useEffect(() => {
@@ -131,15 +122,6 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
       );
     return () => timers.forEach((t) => window.clearTimeout(t));
   }, [popups.map((n) => n.id).join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const act = (run: () => Promise<{ error?: string }>) =>
-    startTransition(async () => {
-      setError(null);
-      const result = await run();
-      if (result.error) setError(result.error);
-      await poll();
-      router.refresh();
-    });
 
   const form = (values: Record<string, string>) => {
     const f = new FormData();
@@ -155,11 +137,11 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={unread ? `Notifications: ${unread} unread` : "Notifications"}
-        className="relative inline-flex size-9 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
+        className="relative mr-2 inline-flex size-10 items-center justify-center rounded-full text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
       >
         <Bell aria-hidden className="size-4" />
         {unread > 0 && (
-          <span className="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-destructive px-1 text-center text-[10px] leading-4 font-semibold text-white">
+          <span className="absolute -top-1.5 -right-2 min-w-5 rounded-full bg-destructive px-1.5 text-center text-[10px] leading-5 ring-2 ring-background font-semibold text-background">
             {unread > 99 ? "99+" : unread}
           </span>
         )}
@@ -169,7 +151,7 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
         <div
           role="dialog"
           aria-label="Unread notifications"
-          className="absolute right-0 z-50 mt-2 w-[min(26rem,calc(100vw-2rem))] rounded-lg border bg-popover text-popover-foreground shadow-sm"
+          className="fixed inset-x-3 top-16 z-50 glass-bar rounded-2xl border text-popover-foreground shadow-lg sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-[26rem]"
         >
           <div className="flex items-center justify-between border-b px-3 py-2">
             <p className="text-sm font-medium">
@@ -183,82 +165,68 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
               View all
             </Link>
           </div>
-          {error && <p className="border-b px-3 py-2 text-xs text-destructive">{error}</p>}
           {items.length === 0 ? (
             <p className="px-3 py-6 text-center text-sm text-muted-foreground">
               New alerts show up here and pop up in the corner.
             </p>
           ) : (
-            <ul className="max-h-[min(28rem,70vh)] divide-y overflow-y-auto">
+            <ul className="max-h-[min(28rem,calc(100dvh-14rem))] divide-y overflow-x-hidden overflow-y-auto overscroll-contain">
               {items.map((n) => (
-                <li key={n.id} className="grid gap-1.5 px-3 py-2.5">
-                  <div className="flex items-start gap-2">
-                    <span
-                      className={cn(
-                        "mt-0.5 rounded px-1 text-[10px] font-semibold uppercase",
-                        SEVERITY_BADGE[n.severity],
-                      )}
-                    >
-                      {n.severity}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium" title={n.title}>
-                        {n.title}
-                      </p>
-                      <p className="line-clamp-2 text-xs break-words text-muted-foreground">
-                        {n.body}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 pl-1">
-                    <span className="text-[11px] text-muted-foreground">
-                      {timeAgo(n.createdAt)}
-                    </span>
-                    {n.alert?.actionable && <AlertStatusBadge status={n.alert.status} />}
-                    {n.alert?.ownerName && n.alert.status === "ACKNOWLEDGED" && (
-                      <span className="text-[11px] text-muted-foreground">
-                        {n.alert.ownerIsMe ? "you're on it" : `${n.alert.ownerName} is on it`}
-                      </span>
-                    )}
-                    <span className="ml-auto flex gap-1">
-                      {canTake(n) && n.alert && (
-                        <button
-                          type="button"
-                          disabled={pending}
-                          onClick={() =>
-                            act(() =>
-                              acknowledgeAlertAction({}, form({ alertId: n.alert?.id ?? "" })),
-                            )
-                          }
-                          className="rounded-md bg-primary px-2 py-1 text-xs font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
-                        >
-                          I&apos;m on it
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={pending}
-                        onClick={() => act(() => markReadAction({}, form({ id: n.id })))}
-                        className="rounded-md border px-2 py-1 text-xs font-medium hover:bg-accent disabled:opacity-50"
+                <li key={n.id} className="min-w-0">
+                  <Link
+                    href={notificationHref(n)}
+                    onClick={() => {
+                      void markReadAction({}, form({ id: n.id }));
+                      setOpen(false);
+                    }}
+                    className="grid min-w-0 gap-1.5 px-3 py-2.5 transition-colors duration-150 hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none"
+                  >
+                    <div className="flex min-w-0 items-start gap-2">
+                      <span
+                        className={cn(
+                          "mt-0.5 shrink-0 rounded px-1 text-[10px] font-semibold uppercase",
+                          SEVERITY_BADGE[n.severity],
+                        )}
                       >
-                        Mark read
-                      </button>
-                    </span>
-                  </div>
+                        {n.severity}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium" title={n.title}>
+                          {n.title}
+                        </p>
+                        <p className="line-clamp-2 text-xs break-words text-muted-foreground">
+                          {n.body}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2 pl-1">
+                      <span className="text-[11px] text-muted-foreground">
+                        {timeAgo(n.createdAt)}
+                      </span>
+                      {n.alert?.actionable && <AlertStatusBadge status={n.alert.status} />}
+                      {n.alert?.actionable && n.alert.occurrences > 1 && (
+                        <span className="text-[11px] text-muted-foreground">
+                          reported {n.alert.occurrences}×
+                        </span>
+                      )}
+                      {n.alert?.jiraKey && (
+                        <span className="text-[11px] text-muted-foreground">
+                          Jira {n.alert.jiraKey}
+                        </span>
+                      )}
+                      {n.alert?.ownerName && n.alert.status === "ACKNOWLEDGED" && (
+                        <span className="text-[11px] text-muted-foreground">
+                          {n.alert.ownerIsMe ? "you're on it" : `${n.alert.ownerName} is on it`}
+                        </span>
+                      )}
+                    </div>
+                  </Link>
                 </li>
               ))}
             </ul>
           )}
           <div className="border-t px-3 py-2 text-[11px] text-muted-foreground">
-            Took an alert? Report what you did from{" "}
-            <Link
-              href="/notifications"
-              onClick={() => setOpen(false)}
-              className="font-medium text-link hover:underline"
-            >
-              Notifications
-            </Link>
-            .
+            Click a notification to open it. Issues are handled in Alert follow-up.
           </div>
         </div>
       )}
@@ -266,7 +234,7 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
       {popups.length > 0 && (
         <div
           aria-live="assertive"
-          className="fixed top-16 right-4 z-40 grid w-[min(24rem,calc(100vw-2rem))] gap-2"
+          className="fixed inset-x-3 top-16 z-40 grid gap-2 sm:inset-x-auto sm:right-4 sm:w-[24rem]"
         >
           {popups.map((n) => {
             const Icon = n.severity === "critical" ? CircleAlert : AlertTriangle;
@@ -309,20 +277,8 @@ export function NotificationBell({ initial }: { initial: NotificationList | null
                   </button>
                 </div>
                 <div className="mt-2 flex justify-end gap-2">
-                  {canTake(n) && n.alert && (
-                    <button
-                      type="button"
-                      disabled={pending}
-                      onClick={() =>
-                        act(() => acknowledgeAlertAction({}, form({ alertId: n.alert?.id ?? "" })))
-                      }
-                      className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
-                    >
-                      I&apos;m on it
-                    </button>
-                  )}
                   <Link
-                    href={`/notifications#n-${n.id}`}
+                    href={notificationHref(n)}
                     onClick={() => seen([n.id])}
                     className="rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-accent"
                   >

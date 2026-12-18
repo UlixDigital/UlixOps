@@ -1,5 +1,5 @@
 // Approved / immediate bulk plugin+theme updates with health + rollback (A108).
-import { randomUUID } from "node:crypto";
+import { claimEnvLock, releaseEnvLock } from "../sites/env-lock";
 import {
   buildHealthUrls,
   type BulkUpdateItemResult,
@@ -13,6 +13,7 @@ import {
   SiteInventoryResult,
   type SnapshotAsset,
   SnapshotJobResult,
+  SnapshotLocation,
   type VersionJumpSafety,
   versionJumpSafety,
 } from "@ulixops/shared";
@@ -25,6 +26,7 @@ import type { RunnerClient } from "../runner/client";
 import { readRetentionDays } from "./retention";
 import type { SnapshotStore } from "./store";
 import { coreUpdateFields } from "../sites/operations";
+import { sshTargetOf } from "../sites/ssh-target";
 import { afterInventoryChange } from "../vulnerabilities/service";
 import { finishAfterVisualCheck, startBeforeVisualCheck } from "../visual/service";
 import type { VisualStore } from "../visual/store";
@@ -58,14 +60,7 @@ export interface BulkRunDeps {
 export type EnvPinned = SiteEnvironment & { hostKey: string };
 
 export function targetOf(env: EnvPinned) {
-  return {
-    host: env.sshHost,
-    port: env.sshPort,
-    user: env.sshUser,
-    wpPath: env.wpPath,
-    credentialRef: env.credentialRef,
-    hostKey: env.hostKey,
-  };
+  return sshTargetOf(env);
 }
 
 function emptyProgress(items: BulkPlannedItem[], now: Date): BulkUpdateRunProgress {
@@ -135,7 +130,7 @@ export async function runHealth(
   deps: Pick<BulkRunDeps, "db" | "runner">,
   env: EnvPinned,
 ): Promise<{ ok: boolean; summary: string }> {
-  const settings = await readHealthSettings(deps.db);
+  const settings = await readHealthSettings(deps.db, env.orgId);
   const origin = healthFetchOrigin(env.url, env.sshHost);
   const urls = buildHealthUrls(origin, settings);
   const raw = await deps.runner.run(
@@ -250,6 +245,7 @@ export async function executeBulkUpdateRun(
         },
         {
           id: env.id,
+          orgId: env.orgId,
           kind: env.kind,
           url: env.url,
           sshHost: env.sshHost,
@@ -269,7 +265,7 @@ export async function executeBulkUpdateRun(
 
   const results: BulkUpdateItemResult[] = [];
   let failures = 0;
-  const days = await readRetentionDays(deps.db, deps.defaultRetentionDays);
+  const days = await readRetentionDays(deps.db, env.orgId, deps.defaultRetentionDays);
 
   for (let index = 0; index < items.length; index++) {
     if (opts.requireHealthyStart && !preOk) break;
@@ -359,7 +355,7 @@ export async function executeBulkUpdateRun(
         await deps.db.backup.update({ where: { id: row.id }, data: { status: "FAILED" } });
         const detail = snap.hostKeyMismatch
           ? "SSH host key mismatch"
-          : snap.detail || "Snapshot failed";
+          : `No restore point could be saved to Google Drive, so this update was skipped. ${snap.detail}`.trim();
         await pushStep("snapshot", false, detail);
       }
     } catch (error) {
@@ -510,7 +506,7 @@ export async function executeBulkUpdateRun(
       };
       await publish();
       const backup = await deps.db.backup.findUniqueOrThrow({ where: { id: row.id } });
-      if (backup.status === "READY" && backup.location !== "pending") {
+      if (backup.status === "READY" && SnapshotLocation.safeParse(backup.location).success) {
         const raw = await deps.runner.run(
           {
             type: "site.snapshot.restore",
@@ -577,6 +573,7 @@ export async function executeBulkUpdateRun(
         },
         {
           id: env.id,
+          orgId: env.orgId,
           kind: env.kind,
           url: env.url,
           sshHost: env.sshHost,
@@ -700,8 +697,13 @@ export async function onBulkUpdateApproved(
     where: { id: payload.siteId },
     include: { environments: true },
   });
+  // The site must belong to the company the approval was filed under (A199).
+  const request = await deps.db.approvalRequest.findUnique({
+    where: { id: requestId },
+    select: { orgId: true },
+  });
   const env = site?.environments.find((e) => e.kind === payload.kind);
-  if (!site || !env?.hostKey || site.archived) {
+  if (!site || site.orgId !== request?.orgId || !env?.hostKey || site.archived) {
     await patchApprovalProgress(deps.db, requestId, {
       runStatus: "failed",
       runDetail: "site_unavailable",
@@ -709,12 +711,9 @@ export async function onBulkUpdateApproved(
     return;
   }
 
-  const token = randomUUID();
-  try {
-    await deps.db.siteEnvironmentLock.create({
-      data: { environmentId: env.id, token, lockedAt: deps.now() },
-    });
-  } catch {
+  // Also takes over a stale lock, and keeps the lock alive for the whole run (A230).
+  const token = await claimEnvLock(deps.db, env.id, deps.now);
+  if (!token) {
     await patchApprovalProgress(deps.db, requestId, {
       runStatus: "failed",
       runDetail: "site_busy",
@@ -739,11 +738,6 @@ export async function onBulkUpdateApproved(
       items: planned,
       actorUserId: decidedById,
       onProgress: async (p) => {
-        // Keep the env lock fresh so SITE_JOB_STALE_MS takeover cannot steal a long run (A110).
-        await deps.db.siteEnvironmentLock.updateMany({
-          where: { environmentId: env.id, token },
-          data: { lockedAt: deps.now() },
-        });
         await patchApprovalProgress(deps.db, requestId, { runProgress: p });
       },
     });
@@ -808,6 +802,6 @@ export async function onBulkUpdateApproved(
       meta: { requestId },
     });
   } finally {
-    await deps.db.siteEnvironmentLock.deleteMany({ where: { environmentId: env.id, token } });
+    await releaseEnvLock(deps.db, env.id, token);
   }
 }

@@ -56,7 +56,15 @@ function CredentialSelect({
   );
 }
 
-function ManualSshFields({ prefix, env }: { prefix: string; env: EnvironmentView | undefined }) {
+function ManualSshFields({
+  prefix,
+  env,
+  custom,
+}: {
+  prefix: string;
+  env: EnvironmentView | undefined;
+  custom: boolean;
+}) {
   const id = (name: string) => `${prefix}${name}`;
   return (
     <>
@@ -99,7 +107,7 @@ function ManualSshFields({ prefix, env }: { prefix: string; env: EnvironmentView
         </div>
       </div>
       <div className="grid gap-1.5">
-        <Label htmlFor={id("wpPath")}>WordPress path</Label>
+        <Label htmlFor={id("wpPath")}>{custom ? "Site path" : "WordPress path"}</Label>
         <Input
           id={id("wpPath")}
           name={id("wpPath")}
@@ -110,6 +118,26 @@ function ManualSshFields({ prefix, env }: { prefix: string; env: EnvironmentView
           required
         />
       </div>
+      {!custom && (
+        <div className="grid gap-1.5">
+          <Label htmlFor={id("wpCliPhp")}>
+            WP-CLI PHP path <span className="font-normal text-muted-foreground">(optional)</span>
+          </Label>
+          <Input
+            id={id("wpCliPhp")}
+            name={id("wpCliPhp")}
+            placeholder="/usr/bin/php8.2"
+            autoComplete="off"
+            spellCheck={false}
+            defaultValue={env?.wpCliPhp ?? ""}
+          />
+          <p className="text-xs text-muted-foreground">
+            Absolute path when the host&apos;s default <code className="text-[0.7rem]">php</code>{" "}
+            lacks mysqli (e.g. SWCP: <code className="text-[0.7rem]">/usr/bin/php8.2</code>). Leave
+            blank to use the server default.
+          </p>
+        </div>
+      )}
     </>
   );
 }
@@ -122,6 +150,7 @@ function EnvironmentBlock({
   host,
   perEnvKeys,
   urlRequired,
+  custom,
 }: {
   prefix: string;
   title: string;
@@ -130,6 +159,7 @@ function EnvironmentBlock({
   host: "WPENGINE" | "OTHER";
   perEnvKeys: boolean;
   urlRequired: boolean;
+  custom: boolean;
 }) {
   const id = (name: string) => `${prefix}${name}`;
   const wpEngine = host === "WPENGINE";
@@ -166,7 +196,7 @@ function EnvironmentBlock({
             />
           </div>
         )}
-        {!wpEngine && <ManualSshFields prefix={prefix} env={env} />}
+        {!wpEngine && <ManualSshFields prefix={prefix} env={env} custom={custom} />}
         {perEnvKeys && (
           <div className="grid gap-1.5 sm:col-span-2">
             <Label htmlFor={id("credentialRef")}>SSH key (from the vault)</Label>
@@ -199,6 +229,8 @@ export function SiteForm({
   const production = site?.environments.find((e) => e.kind === "PRODUCTION");
   const staging = site?.environments.find((e) => e.kind === "STAGING");
   const [host, setHost] = useState<"WPENGINE" | "OTHER">(site?.host ?? "WPENGINE");
+  const [platform, setPlatform] = useState<"WORDPRESS" | "CUSTOM">(site?.platform ?? "WORDPRESS");
+  const custom = platform === "CUSTOM";
   const [hasStaging, setHasStaging] = useState(Boolean(staging));
   const [perEnvKeys, setPerEnvKeys] = useState(
     Boolean(production && staging && production.credentialRef !== staging.credentialRef),
@@ -226,7 +258,13 @@ export function SiteForm({
           (from a *.wpengine.com URL, or the install field). You choose which vault key to use.
         </Notice>
       )}
-      <div className="grid gap-3 sm:grid-cols-3">
+      {custom && (
+        <Notice>
+          Custom sites use SSH and the public URL only. UlixOps does not run WP-CLI, read plugins,
+          or apply WordPress updates.
+        </Notice>
+      )}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="grid gap-1.5">
           <Label htmlFor="name">Name</Label>
           <Input id="name" name="name" maxLength={100} required defaultValue={site?.name} />
@@ -241,6 +279,18 @@ export function SiteForm({
           >
             <option value="WPENGINE">WP Engine</option>
             <option value="OTHER">Other</option>
+          </Select>
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="platform">Site type</Label>
+          <Select
+            id="platform"
+            name="platform"
+            value={platform}
+            onChange={(e) => setPlatform(e.target.value === "CUSTOM" ? "CUSTOM" : "WORDPRESS")}
+          >
+            <option value="WORDPRESS">WordPress</option>
+            <option value="CUSTOM">Custom</option>
           </Select>
         </div>
         <div className="grid gap-1.5">
@@ -296,6 +346,7 @@ export function SiteForm({
         host={host}
         perEnvKeys={perEnvKeys}
         urlRequired
+        custom={custom}
       />
 
       <fieldset className="grid gap-3 rounded-lg border p-4">
@@ -341,7 +392,7 @@ export function SiteForm({
                 />
               </div>
             )}
-            {host === "OTHER" && <ManualSshFields prefix="stg_" env={staging} />}
+            {host === "OTHER" && <ManualSshFields prefix="stg_" env={staging} custom={custom} />}
             {perEnvKeys && (
               <div className="grid gap-1.5 sm:col-span-2">
                 <Label htmlFor="stg_credentialRef">SSH key (from the vault)</Label>

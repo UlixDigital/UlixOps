@@ -13,7 +13,7 @@ export const INTEGRITY_STATUS: Record<
   IntegrityCheckView["status"],
   { label: string; tone: string }
 > = {
-  RUNNING: { label: "Checking…", tone: "bg-primary/10 text-primary" },
+  RUNNING: { label: "Checking…", tone: "bg-primary/10 text-link" },
   CLEAN: { label: "Matches WordPress.org", tone: "bg-success/10 text-success" },
   CHANGED: { label: "Files changed", tone: "bg-destructive/10 text-destructive" },
   FAILED: { label: "Check failed", tone: "bg-warning/10 text-warning" },

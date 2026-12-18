@@ -232,3 +232,171 @@ describe("Cloudflare jobs", () => {
     expect(cf.calls).toHaveLength(0);
   });
 });
+
+describe("cf.insights (A218)", () => {
+  const NOW = Date.parse("2026-12-14T12:00:00Z");
+  const reply = (result: unknown, status = 200) =>
+    new Response(
+      JSON.stringify({
+        success: status < 400,
+        errors: status < 400 ? [] : [{ message: `denied ${TOKEN}` }],
+        result,
+      }),
+      { status },
+    );
+  const graph = (data: unknown) => new Response(JSON.stringify({ data }), { status: 200 });
+
+  function fake(opts: { failBots?: boolean; failGraph?: boolean } = {}) {
+    const calls: { method: string; path: string }[] = [];
+    const fetchImpl: typeof fetch = async (input, init = {}) => {
+      const url = new URL(String(input));
+      const path = url.pathname.replace("/client/v4", "");
+      calls.push({ method: init.method ?? "GET", path });
+      if (path === "/graphql") {
+        if (opts.failGraph)
+          return new Response(JSON.stringify({ errors: [{ message: `no access ${TOKEN}` }] }), {
+            status: 200,
+          });
+        const q = JSON.parse(String(init.body)).query as string;
+        if (q.includes("httpRequests1dGroups"))
+          return graph({
+            viewer: {
+              zones: [
+                {
+                  httpRequests1dGroups: [
+                    {
+                      dimensions: { date: "2026-12-13" },
+                      sum: {
+                        requests: 100,
+                        cachedRequests: 60,
+                        bytes: 5000,
+                        cachedBytes: 3000,
+                        threats: 2,
+                        responseStatusMap: [
+                          { edgeResponseStatus: 200, requests: 90 },
+                          { edgeResponseStatus: 404, requests: 8 },
+                          { edgeResponseStatus: 503, requests: 2 },
+                        ],
+                      },
+                      uniq: { uniques: 40 },
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+        return graph({
+          viewer: {
+            zones: [
+              {
+                byAction: [{ count: 5, dimensions: { action: "block" } }],
+                recent: [
+                  {
+                    action: "block",
+                    source: "waf",
+                    datetime: "2026-12-14T11:00:00Z",
+                    clientCountryName: "XX",
+                    clientRequestHTTPHost: "example.com",
+                    clientRequestPath: "/wp-login.php",
+                  },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith("/settings"))
+        return reply([
+          { id: "ssl", value: "strict" },
+          { id: "always_use_https", value: "on" },
+          { id: "min_tls_version", value: "1.2" },
+          { id: "security_level", value: "medium" },
+          { id: "browser_check", value: "off" },
+        ]);
+      if (path.endsWith("/bot_management"))
+        return opts.failBots ? reply(null, 403) : reply({ fight_mode: true });
+      if (path.endsWith("/dnssec")) return reply({ status: "active" });
+      if (path.endsWith("/rulesets"))
+        return reply([{ phase: "http_request_firewall_managed", kind: "zone" }]);
+      return reply(null, 404);
+    };
+    return { fetchImpl, calls };
+  }
+
+  it("collects metrics, settings and firewall events with GET/read queries only", async () => {
+    const f = fake();
+    const result = await handleJob({ type: "cf.insights", zoneId: ZONE }, {
+      vault: vault(),
+      cloudflareFetch: f.fetchImpl,
+      now: () => NOW,
+    } as never);
+    expect(result).toMatchObject({ ok: true });
+    const r = result as {
+      insights: {
+        metrics: {
+          ok: boolean;
+          data: { days: unknown[]; statuses: { group: string; requests: number }[] };
+        };
+        settings: { data: Record<string, unknown> };
+        firewall: { data: { recent: { path: string }[] } };
+      };
+    };
+    expect(r.insights.metrics.data.days).toHaveLength(1);
+    expect(r.insights.metrics.data.statuses).toContainEqual({ group: "4xx", requests: 8 });
+    expect(r.insights.settings.data).toMatchObject({
+      sslMode: "strict",
+      alwaysUseHttps: true,
+      browserCheck: false,
+      botFightMode: true,
+      dnssec: "active",
+      managedWaf: true,
+      customRules: false,
+    });
+    expect(r.insights.firewall.data.recent[0]?.path).toBe("/wp-login.php");
+    expect(f.calls.every((c) => c.method === "GET" || c.path === "/graphql")).toBe(true);
+  });
+
+  it("counts events itself when the grouped query comes back empty", async () => {
+    const base = fake().fetchImpl;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const body = init?.body ? String(init.body) : "";
+      if (String(input).endsWith("/graphql") && body.includes("firewallEventsAdaptiveGroups"))
+        return graph({ viewer: { zones: [{ byAction: [] }] } });
+      return base(input, init);
+    };
+    const result = (await handleJob({ type: "cf.insights", zoneId: ZONE }, {
+      vault: vault(),
+      cloudflareFetch: fetchImpl,
+      now: () => NOW,
+    } as never)) as { insights: { firewall: { data: { byAction: unknown[] } } } };
+    expect(result.insights.firewall.data.byAction).toEqual([{ action: "block", count: 1 }]);
+  });
+
+  it("keeps working when one scope is missing and never leaks the token", async () => {
+    const f = fake({ failBots: true, failGraph: true });
+    const result = await handleJob({ type: "cf.insights", zoneId: ZONE }, {
+      vault: vault(),
+      cloudflareFetch: f.fetchImpl,
+      now: () => NOW,
+    } as never);
+    const json = JSON.stringify(result);
+    expect(json).not.toContain(TOKEN);
+    const r = result as {
+      insights: {
+        metrics: { ok: boolean };
+        settings: { ok: boolean; data: { botFightMode: boolean | null } };
+      };
+    };
+    expect(r.insights.metrics.ok).toBe(false);
+    expect(r.insights.settings.ok).toBe(true);
+    expect(r.insights.settings.data.botFightMode).toBeNull();
+  });
+
+  it("says so when no token is in the vault", async () => {
+    const result = await handleJob({ type: "cf.insights", zoneId: ZONE }, {
+      vault: vault(false),
+      cloudflareFetch: fake().fetchImpl,
+    } as never);
+    expect(result).toMatchObject({ ok: false });
+  });
+});

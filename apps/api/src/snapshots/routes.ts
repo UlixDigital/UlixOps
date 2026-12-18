@@ -1,5 +1,5 @@
 // Quick snapshots + restore + plugin update with pre-update snapshot (Build Order step 8).
-import { randomUUID } from "node:crypto";
+import { claimEnvLock, releaseEnvLock } from "../sites/env-lock";
 import {
   type BackupList,
   type BackupView,
@@ -17,6 +17,7 @@ import {
   type SnapshotActionResponse,
   type SnapshotAsset,
   SnapshotJobResult,
+  SnapshotLocation,
   SiteInventoryResult,
   UpdatePluginRequest,
   UpdateThemeRequest,
@@ -24,6 +25,7 @@ import {
   UpdateCoreRequest,
   DeletePluginRequest,
   DeleteThemeRequest,
+  DeleteQuickSnapshotsRequest,
   type CoreUpdateResponse,
   CoreVersion,
   versionJumpSafety,
@@ -35,8 +37,8 @@ import { requestApproval, selfApproveIfAllowed } from "../approvals/routes";
 import { raiseAlert } from "../alerts";
 import { audit } from "../audit";
 import type { Db } from "../db";
+import type { Prisma } from "../generated/prisma/client";
 import {
-  Prisma,
   type Backup,
   type Site,
   type SiteEnvironment,
@@ -45,7 +47,9 @@ import {
 import { authorize, clientIpOf, permitted, sessionOf } from "../http/guard";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
+import { findSiteForUser, siteWhereForUser } from "../sites/access";
 import { coreUpdateFields, items, jobSummary } from "../sites/operations";
+import { sshTargetOf } from "../sites/ssh-target";
 import {
   type BulkPlannedItem,
   executeBulkUpdateRun,
@@ -122,9 +126,8 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
     const kind = EnvKind.safeParse(String(req.params.kind ?? "").toUpperCase());
     const site =
       id.success && kind.success
-        ? await db.site.findUnique({
-            where: { id: id.data },
-            include: { environments: { where: { kind: kind.data } } },
+        ? await findSiteForUser(db, sessionOf(req).user, id.data, {
+            environments: { where: { kind: kind.data } },
           })
         : null;
     const env = site?.environments[0];
@@ -148,33 +151,13 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
   }
 
   async function claim(environmentId: string): Promise<string | null> {
-    const token = randomUUID();
-    const at = now();
-    try {
-      await db.siteEnvironmentLock.create({ data: { environmentId, token, lockedAt: at } });
-      return token;
-    } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002"))
-        throw error;
-    }
-    const taken = await db.siteEnvironmentLock.updateMany({
-      where: { environmentId, lockedAt: { lt: new Date(at.getTime() - SITE_JOB_STALE_MS) } },
-      data: { token, lockedAt: at },
-    });
-    return taken.count === 1 ? token : null;
+    return claimEnvLock(db, environmentId, now);
   }
 
   const release = (environmentId: string, token: string) =>
-    db.siteEnvironmentLock.deleteMany({ where: { environmentId, token } });
+    releaseEnvLock(db, environmentId, token);
 
-  const targetOf = (env: SiteEnvironment & { hostKey: string }) => ({
-    host: env.sshHost,
-    port: env.sshPort,
-    user: env.sshUser,
-    wpPath: env.wpPath,
-    credentialRef: env.credentialRef,
-    hostKey: env.hostKey,
-  });
+  const targetOf = (env: SiteEnvironment & { hostKey: string }) => sshTargetOf(env);
   const pinned = (env: SiteEnvironment): env is SiteEnvironment & { hostKey: string } =>
     env.hostKey !== null;
 
@@ -354,7 +337,7 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
     asset: SnapshotAsset = "plugin",
   ): Promise<z.infer<typeof SnapshotActionResponse>> {
     await purgeExpired(db, deps.snapshots, now());
-    const days = await readRetentionDays(db, deps.defaultRetentionDays);
+    const days = await readRetentionDays(db, site.orgId, deps.defaultRetentionDays);
     const userId = sessionOf(req).user.id;
     const expiresAt = new Date(now().getTime() + days * 86_400_000);
     // Row first so we have a backup id; blob location comes back from the runner (A103).
@@ -440,7 +423,7 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
     });
     if (updated.status === "PENDING") {
       if (updated.location !== "pending") {
-        await deps.snapshots.remove(updated.location).catch(() => undefined);
+        await deps.snapshots.remove(updated.location);
       }
       updated = await db.backup.update({
         where: { id: row.id },
@@ -465,7 +448,9 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
       res.status(404).json({ error: "not_found" });
       return;
     }
-    if (!(await deps.snapshots.exists(backup.location))) {
+    // Snapshots live only on Google Drive (A211). Rows from before that pointed at hub files.
+    const location = SnapshotLocation.safeParse(backup.location);
+    if (!location.success) {
       res.status(409).json({ error: "snapshot_missing" });
       return;
     }
@@ -490,7 +475,7 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
               backupId: backup.id,
               plugin,
               includesDb: backup.includesDb,
-              location: backup.location !== "pending" ? backup.location : undefined,
+              location: location.data,
             },
             SNAPSHOT_TIMEOUT_MS,
           ),
@@ -1172,7 +1157,13 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
 
     const needsApproval = kind.data === "PRODUCTION" && planned.length >= 2;
     if (needsApproval) {
-      const blocked = await bulkUpdateBlockedByPriorApproval(db, site.id, kind.data, planned);
+      const blocked = await bulkUpdateBlockedByPriorApproval(
+        db,
+        site.orgId,
+        site.id,
+        kind.data,
+        planned,
+      );
       if (blocked) {
         res.status(409).json({ error: "bulk_update_active" });
         return;
@@ -1267,6 +1258,7 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
     if (!found) return;
     const recent = await db.approvalRequest.findFirst({
       where: {
+        orgId: found.site.orgId,
         action: "site.bulk_update",
         status: "APPROVED",
         AND: [
@@ -1312,6 +1304,7 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
 
     const pending = await db.approvalRequest.findFirst({
       where: {
+        orgId: site.orgId,
         action: "site.bulk_update",
         status: "PENDING",
         AND: [
@@ -1335,6 +1328,7 @@ export function snapshotSiteRouter(deps: SnapshotDeps): Router {
 
     const recent = await db.approvalRequest.findFirst({
       where: {
+        orgId: site.orgId,
         action: "site.bulk_update",
         status: "APPROVED",
         AND: [
@@ -1435,6 +1429,7 @@ function bulkItemsCoveredBy(planned: BulkItem[], prior: BulkItem[]): boolean {
  */
 async function bulkUpdateBlockedByPriorApproval(
   db: Db,
+  orgId: string,
   siteId: string,
   kind: string,
   planned: BulkItem[],
@@ -1443,6 +1438,7 @@ async function bulkUpdateBlockedByPriorApproval(
   // approved and not failed must not open a new approval loop.
   const recent = await db.approvalRequest.findMany({
     where: {
+      orgId,
       action: "site.bulk_update",
       status: "APPROVED",
       AND: [
@@ -1472,14 +1468,17 @@ async function bulkUpdateBlockedByPriorApproval(
 export function backupsRouter(deps: SnapshotDeps): Router {
   const { db, now } = deps;
   const router = Router();
-  router.use(authorize("sites.view", deps));
 
-  router.get("/", async (_req, res) => {
+  router.get("/", authorize("sites.view", deps), async (req, res) => {
     await purgeExpired(db, deps.snapshots, now());
     const rows = await db.backup.findMany({
-      where: { status: { in: ["READY", "FAILED", "PENDING"] }, kind: "QUICK_SNAPSHOT" },
+      where: {
+        status: { in: ["READY", "FAILED", "PENDING"] },
+        kind: "QUICK_SNAPSHOT",
+        site: siteWhereForUser(sessionOf(req).user),
+      },
       orderBy: { createdAt: "desc" },
-      take: 200,
+      take: 500,
       include: { site: { select: { name: true } }, environment: { select: { kind: true } } },
     });
     const wanted = [...new Set(rows.map((r) => r.createdById).filter((id): id is string => !!id))];
@@ -1507,6 +1506,43 @@ export function backupsRouter(deps: SnapshotDeps): Router {
         createdBy: row.createdById ? (map.get(row.createdById) ?? null) : null,
       })),
     } satisfies z.infer<typeof BackupList>);
+  });
+
+  /** Super Admin: hard-delete selected hub quick snapshots (A188). Never touches Drive full backups. */
+  router.post("/delete", authorize("snapshots.delete", deps), async (req, res) => {
+    const body = DeleteQuickSnapshotsRequest.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ error: "bad_request" });
+      return;
+    }
+    const ids = [...new Set(body.data.ids)];
+    const rows = await db.backup.findMany({
+      where: {
+        id: { in: ids },
+        kind: "QUICK_SNAPSHOT",
+        site: siteWhereForUser(sessionOf(req).user),
+      },
+      select: { id: true, location: true, site: { select: { orgId: true } } },
+    });
+    // Drive first: a snapshot whose Drive file can't be deleted keeps its row (and is skipped),
+    // so no copy is ever left behind on Drive without the hub knowing (A211).
+    const gone = await deps.snapshots.removeRows(rows);
+    const deletable = rows.filter((r) => gone.has(r.location));
+    const skipped = ids.length - deletable.length;
+    for (const row of deletable) await db.backup.delete({ where: { id: row.id } });
+    rows.splice(0, rows.length, ...deletable);
+    await audit(
+      db,
+      {
+        userId: sessionOf(req).user.id,
+        action: "snapshots.quick.delete",
+        result: "success",
+        ip: clientIpOf(req),
+        meta: { deleted: rows.length, skipped, ids: rows.map((r) => r.id) },
+      },
+      now(),
+    );
+    res.json({ deleted: rows.length, skipped });
   });
 
   return router;

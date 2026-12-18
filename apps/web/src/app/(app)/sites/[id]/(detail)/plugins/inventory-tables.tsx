@@ -105,7 +105,7 @@ export function PluginsTable({
                   submitLabel="Update"
                   confirm={{
                     title: `Update ${p.title || p.name} on ${where}?`,
-                    description: `UlixOps will take a quick snapshot of the plugin folder first${p.updateVersion && p.version.split(".")[0] !== p.updateVersion.split(".")[0] ? " (and the database, because this looks like a major version bump)" : ""}, then run the update. Use Emergency → Restore latest snapshot if something breaks.`,
+                    description: `UlixOps will first save an encrypted restore point of the plugin folder to Google Drive (never on the hub; if that fails, the update is blocked)${p.updateVersion && p.version.split(".")[0] !== p.updateVersion.split(".")[0] ? " (and the database, because this looks like a major version bump)" : ""}, then run the update. Use Emergency → Restore latest snapshot if something breaks.`,
                   }}
                 >
                   <input type="hidden" name="siteId" value={siteId} />
@@ -245,7 +245,7 @@ function DeleteButton({
       pendingLabel="Deleting…"
       confirm={{
         title: `Delete ${asset} ${item.title || item.name} ${item.version} from ${where}?`,
-        description: `UlixOps snapshots the ${asset} folder first, then deletes its files. ${asset === "plugin" ? "Its uninstall routine does not run, so its settings stay in the database. " : ""}To bring it back, restore the snapshot from Snapshots & backups.`,
+        description: `UlixOps first saves an encrypted snapshot of the ${asset} folder to Google Drive (if that fails, nothing is deleted), then deletes its files. ${asset === "plugin" ? "Its uninstall routine does not run, so its settings stay in the database. " : ""}To bring it back, restore the snapshot from Snapshots & backups.`,
       }}
     >
       <input type="hidden" name="siteId" value={siteId} />

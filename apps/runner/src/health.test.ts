@@ -30,6 +30,7 @@ const target = {
   user: "wpdev",
   wpPath: "/var/www/html",
   credentialRef: "SSH_KEY_TEST",
+  vaultScope: "platform",
   hostKey: `SHA256:${"B".repeat(43)}`,
 };
 
@@ -93,6 +94,36 @@ describe("runHealthCheck", () => {
     expect(result.ok).toBe(false);
     expect(result.urls[0]?.criticalText).toBe(true);
     expect(result.errorLog).toMatchObject({ ok: false, fatalLines: 1, skipped: false });
+    vi.unstubAllGlobals();
+  });
+
+  it("names Cloudflare bot challenges so Admins know to allowlist the hub", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            "<html><title>Just a moment...</title><body>cdn-cgi/challenge-platform</body></html>",
+            {
+              status: 403,
+            },
+          ),
+      ),
+    );
+    const result = await runHealthCheck(
+      session({}),
+      target,
+      {
+        urls: ["https://shop.example.test/"],
+        origin: "https://shop.example.test",
+        thresholdMs: 5_000,
+        checkErrorLog: false,
+      },
+      () => 1_000,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.urls[0]?.detail).toMatch(/Cloudflare bot challenge/);
+    expect(result.summary).toMatch(/3\.19\.16\.101/);
     vi.unstubAllGlobals();
   });
 

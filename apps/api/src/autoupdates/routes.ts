@@ -7,8 +7,9 @@ import {
   AutoUpdateSettingsRequest,
   RecordId,
 } from "@ulixops/shared";
-import { Router } from "express";
+import { type Request, Router } from "express";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
+import { findSiteForUser } from "../sites/access";
 import {
   type AutoUpdateDeps,
   autoUpdateOverview,
@@ -23,9 +24,9 @@ import {
 /** /auto-updates: every site's schedule, and switching on for one or many sites. */
 export function autoUpdatesRouter(deps: AutoUpdateDeps): Router {
   const router = Router();
-  router.get("/", authorize("sites.view", deps), async (_req, res) => {
+  router.get("/", authorize("sites.view", deps), async (req, res) => {
     const body: AutoUpdateOverview = {
-      rows: await autoUpdateOverview(deps),
+      rows: await autoUpdateOverview(deps, sessionOf(req).user),
       running: isAutoUpdating(),
     };
     res.json(body);
@@ -58,14 +59,14 @@ export function siteAutoUpdateRouter(deps: AutoUpdateDeps): Router {
   const { db } = deps;
   const router = Router();
 
-  const siteOf = async (raw: unknown) => {
-    const id = RecordId.safeParse(raw);
+  const siteOf = async (req: Request) => {
+    const id = RecordId.safeParse(req.params.id);
     if (!id.success) return null;
-    return db.site.findFirst({ where: { id: id.data }, include: { environments: true } });
+    return findSiteForUser(db, sessionOf(req).user, id.data, { environments: true });
   };
 
   router.get("/:id/auto-updates", authorize("sites.view", deps), async (req, res) => {
-    const site = await siteOf(req.params.id);
+    const site = await siteOf(req);
     if (!site) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -75,7 +76,7 @@ export function siteAutoUpdateRouter(deps: AutoUpdateDeps): Router {
 
   router.put("/:id/auto-updates", authorize("sites.manage", deps), async (req, res) => {
     const body = AutoUpdateSettingsRequest.safeParse(req.body);
-    const site = await siteOf(req.params.id);
+    const site = await siteOf(req);
     if (!site || !body.success) {
       res.status(site ? 400 : 404).json({ error: site ? "bad_request" : "not_found" });
       return;
@@ -92,7 +93,7 @@ export function siteAutoUpdateRouter(deps: AutoUpdateDeps): Router {
   });
 
   router.post("/:id/auto-updates/disable", authorize("sites.manage", deps), async (req, res) => {
-    const site = await siteOf(req.params.id);
+    const site = await siteOf(req);
     if (!site) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -106,7 +107,7 @@ export function siteAutoUpdateRouter(deps: AutoUpdateDeps): Router {
     authorize("sites.manage", deps),
     async (req, res) => {
       const body = AutoUpdateHoldClearRequest.safeParse(req.body);
-      const site = await siteOf(req.params.id);
+      const site = await siteOf(req);
       if (!site || !body.success) {
         res.status(site ? 400 : 404).json({ error: site ? "bad_request" : "not_found" });
         return;

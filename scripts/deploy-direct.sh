@@ -1,13 +1,16 @@
 #!/bin/sh
 # Deploy the local working tree straight to the UlixOps AWS VPS over SSH — no git required.
-#   DEPLOY_HOST=ulixops@18.218.128.255 sh scripts/deploy-direct.sh
+#   DEPLOY_HOST=ulixops@3.19.16.101 sh scripts/deploy-direct.sh
 #
 # Syncs the project (excluding secrets, node_modules, build output, .git) via rsync/SSH,
 # then builds/restarts the production compose stack. Runtime secrets stay only in
 # ~/ulixops.env on the server. Use this when there is no GitHub remote / local .git.
 set -eu
 
-: "${DEPLOY_HOST:?set DEPLOY_HOST, e.g. DEPLOY_HOST=ulixops@18.218.128.255}"
+: "${DEPLOY_HOST:?set DEPLOY_HOST, e.g. DEPLOY_HOST=ulixops@3.19.16.101}"
+case "$DEPLOY_HOST" in
+  -* | *[!A-Za-z0-9@._:-]*) echo "deploy-direct: DEPLOY_HOST must look like user@host" >&2; exit 1 ;;
+esac
 key="${DEPLOY_KEY:-$HOME/.ssh/ulixops_deploy_ed25519}"
 root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
@@ -27,10 +30,11 @@ rsync_ssh() { ssh -i "$key" -o IdentitiesOnly=yes "$@"; }
 rev="direct-$(date -u +%Y%m%dT%H%M%SZ)"
 
 echo "deploy-direct: checking the server env file (missing secrets are generated on the server)"
-remote 'set -eu; umask 077; touch ~/ulixops.env
+remote 'set -eu; umask 077; touch ~/ulixops.env; chmod 600 ~/ulixops.env
+  [ -z "$(tail -c1 ~/ulixops.env)" ] || echo >> ~/ulixops.env
   add() { if ! grep -q "^$1=." ~/ulixops.env; then echo "$1=$2" >> ~/ulixops.env; echo "deploy: generated $1"; fi; }
   for name in POSTGRES_PASSWORD APP_DB_PASSWORD REDIS_PASSWORD TEST_WP_DB_PASSWORD SESSION_SECRET \
-    TOTP_ENCRYPTION_KEY SNAPSHOT_ENCRYPTION_KEY INFISICAL_DB_PASSWORD INFISICAL_REDIS_PASSWORD; do
+    TOTP_ENCRYPTION_KEY INFISICAL_DB_PASSWORD INFISICAL_REDIS_PASSWORD; do
     add "$name" "$(openssl rand -hex 32)"
   done
   add INFISICAL_ENCRYPTION_KEY "$(openssl rand -hex 16)"
@@ -64,6 +68,17 @@ rsync -a --delete \
   --exclude '.cursor/' \
   --exclude 'agent-transcripts/' \
   --exclude '*.pem' \
+  --exclude 'new pem key/' \
+  --exclude '.vscode/' \
+  --exclude '.idea/' \
+  --exclude '*.code-workspace' \
+  --exclude 'id_*' \
+  --exclude '*.p12' \
+  --exclude '*.pfx' \
+  --exclude '*.dump' \
+  --exclude '*.tar.gz' \
+  --exclude '*.tgz' \
+  --exclude 'apps/e2e/test-results/' \
   --exclude '*.key' \
   --exclude '*_ed25519' \
   --exclude '*_ed25519.pub' \
@@ -80,16 +95,17 @@ remote "set -eu
   docker compose --env-file ~/ulixops.env -f docker-compose.yml -f docker-compose.prod.yml \
     up -d --build --remove-orphans
   # Runner/API run as uid 1000 (node). Named volumes are root-owned on first create;
-  # without this, snapshot writes and visual checks fail with EACCES (A100, A163).
+  # without this, visual checks and plugin uploads fail with EACCES (A100, A163).
   # Must use a plain container: the runner service drops CAP_CHOWN.
   proj=\"\$(basename \"\$PWD\")\"
   docker run --rm \
-    -v \"\${proj}_snapshot-store:/data/snapshots\" \
     -v \"\${proj}_plugin-store:/data/plugins\" \
     -v \"\${proj}_visual-work:/visual-work\" \
     -v \"\${proj}_visual-store:/data/visual\" \
     alpine:3.20 \
-    sh -c 'chown -R 1000:1000 /data/snapshots /data/plugins /visual-work /data/visual && chmod 750 /data/snapshots /data/plugins /visual-work /data/visual'
+    sh -c 'chown -R 1000:1000 /data/plugins /visual-work /data/visual && chmod 750 /data/plugins /visual-work /data/visual'
+  # Quick snapshots live only on Google Drive now (A211): drop the old local snapshot volume.
+  docker volume rm \"\${proj}_snapshot-store\" >/dev/null 2>&1 || true
   docker compose --env-file ~/ulixops.env -f docker-compose.yml -f docker-compose.prod.yml ps"
 
 if ! remote 'grep -q "^INFISICAL_CLIENT_ID=." ~/ulixops.env'; then
@@ -112,6 +128,12 @@ if ! remote 'grep -q "^INFISICAL_CLIENT_ID=." ~/ulixops.env'; then
     docker compose --env-file ~/ulixops.env -f docker-compose.yml -f docker-compose.prod.yml \
       up -d runner"
   echo "deploy-direct: vault ready. Move ~/infisical-admin.txt on the server to the password manager."
+fi
+
+# Optional: PRUNE_DOCKER=1 also clears the Docker build cache and unused images (never volumes).
+if [ "${PRUNE_DOCKER:-}" = "1" ]; then
+  echo "deploy-direct: clearing Docker build cache"
+  remote "sh ~/ulixops/scripts/prune-docker.sh"
 fi
 
 echo "deploy-direct: $rev is running on $DEPLOY_HOST. Open https://ulixops.ulixdigital.com"

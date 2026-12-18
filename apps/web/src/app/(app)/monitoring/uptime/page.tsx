@@ -1,6 +1,6 @@
-// Monitoring → Uptime (Phase 3 step 2, A149): every production site checked every 5 minutes,
+// Monitoring → Uptime (Phase 3 step 2, A149 / A207): every production site checked every minute,
 // response time, uptime over 24 h / 7 / 30 days, and the outage history.
-import { isClientViewer, UptimeOverview, uptimePercent } from "@ulixops/shared";
+import { isClientViewer, UptimeOverview, uptimeEveryLabel, uptimePercent } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { LiveRefresh } from "@/app/(app)/deployments/[id]/live-refresh";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -26,7 +26,7 @@ export default async function UptimePage() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Monitoring</h1>
         <p className="text-sm text-muted-foreground">
-          Each site&apos;s homepage is loaded every 5 minutes, the way a visitor would. Two failed
+          Each site&apos;s homepage is loaded every minute, the way a visitor would. Two failed
           checks in a row count as down and send an alert; another goes out when it&apos;s back.
         </p>
       </div>
@@ -66,12 +66,12 @@ export default async function UptimePage() {
 
   return (
     <div className="grid gap-4">
-      <LiveRefresh intervalMs={status.running ? 3_000 : 60_000} />
+      <LiveRefresh intervalMs={status.running ? 3_000 : 15_000} />
       {header}
       {status.ok === false && (
         <Notice tone="error">
-          The last scheduled check failed ({status.error ?? "unknown error"}). It runs again in 5
-          minutes.
+          The last scheduled check failed ({status.error ?? "unknown error"}). It runs again{" "}
+          {uptimeEveryLabel(res.data.intervalMinutes)}.
         </Notice>
       )}
       <section aria-label="Uptime summary" className="grid grid-cols-2 gap-3 md:grid-cols-5">
@@ -91,7 +91,7 @@ export default async function UptimePage() {
                 : "Not yet"}
           </p>
           <p className="mt-1 text-[11px] text-muted-foreground">
-            Every {res.data.intervalMinutes} minutes, production sites
+            {uptimeEveryLabel(res.data.intervalMinutes)}, production sites
           </p>
         </Card>
       </section>

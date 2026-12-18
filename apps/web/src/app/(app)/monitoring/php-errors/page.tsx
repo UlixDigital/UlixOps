@@ -1,5 +1,5 @@
 // Monitoring → PHP errors (Phase 4 step 1, A159): every site's debug.log at a glance.
-import { can, ErrorLogOverview, isClientViewer } from "@ulixops/shared";
+import { ErrorLogOverview, isClientViewer, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { ActionForm } from "@/components/action-form";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -68,7 +68,7 @@ export default async function PhpErrorsPage() {
               on (UlixOps mu-plugin) before PHP errors appear here.
             </CardDescription>
           </div>
-          {can(user.role, "sites.manage") && off.length > 0 && (
+          {canUser(user, "sites.manage") && off.length > 0 && (
             <ActionForm
               action={bulkLoggingAction}
               submitLabel={`Switch logging on for ${off.length} site${off.length === 1 ? "" : "s"}`}

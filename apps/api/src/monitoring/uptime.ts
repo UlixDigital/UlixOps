@@ -1,12 +1,14 @@
-// Uptime monitoring (Phase 3 step 2, A149). Every 5 minutes the runner fetches each active
+// Uptime monitoring (Phase 3 step 2, A149 / A207). Every minute the runner fetches each active
 // site's production homepage (one batched job on its own queue); this module stores each
 // result, opens an incident after two failed checks in a row ("down" alert) and closes it on
 // the next good one ("up" alert). Read-only on the sites, so the schedule is not an
 // approval-gated bulk action; routine runs aren't audited, incidents and manual actions are.
+import { scheduledOrgWhere } from "../orgs/settings";
 import {
   nextUptimeState,
   UPTIME_INCIDENT_DAYS,
   UPTIME_INTERVAL_MS,
+  uptimeEveryLabel,
   UPTIME_SAMPLE_DAYS,
   type UptimeHour,
   type UptimeIncidentView,
@@ -90,7 +92,7 @@ export async function startUptimeCheck(
   running = true;
   let envs: EnvRow[];
   try {
-    envs = await monitoredEnvironments(deps.db, siteId);
+    envs = await monitoredEnvironments(deps.db, siteId, deps.now());
   } catch (error) {
     running = false;
     throw error;
@@ -116,12 +118,18 @@ export async function startUptimeCheck(
 }
 
 /** Production environments of active sites with monitoring on. */
-function monitoredEnvironments(db: Db, siteId?: string): Promise<EnvRow[]> {
+function monitoredEnvironments(db: Db, siteId?: string, at: Date = new Date()): Promise<EnvRow[]> {
   return db.siteEnvironment.findMany({
     where: {
       kind: "PRODUCTION",
       uptimeEnabled: true,
-      site: { archived: false, ...(siteId ? { id: siteId } : {}) },
+      site: {
+        archived: false,
+        ...(siteId
+          ? { id: siteId }
+          : // Scheduled probing skips suspended and unpaid companies (A225).
+            { org: scheduledOrgWhere(at) }),
+      },
     },
     include: {
       site: { select: { id: true, name: true } },
@@ -197,7 +205,7 @@ async function runUptime(
   // sites: record nothing rather than alert for every client at once.
   if (full && results.length >= ALL_FAILED_GUARD && results.every((r) => !r.ok))
     return finish(
-      "Every site failed at once, so the problem is probably the hub's own network. Nothing was recorded; the next check runs in 5 minutes.",
+      `Every site failed at once, so the problem is probably the hub's own network. Nothing was recorded; the next check runs ${uptimeEveryLabel()}.`,
     );
 
   const at = now();
@@ -244,7 +252,7 @@ async function runUptime(
       await deps.notifier.notify?.({
         kind: "uptime.down",
         title: `Site down: ${env.site.name}`,
-        body: `${env.url} failed ${state.failures} checks in a row since ${hhmm(failingSince ?? at)} UTC: ${r.error ?? "no answer"}. UlixOps keeps checking every 5 minutes and tells you when it's back.`,
+        body: `${env.url} failed ${state.failures} checks in a row since ${hhmm(failingSince ?? at)} UTC: ${r.error ?? "no answer"}. UlixOps keeps checking ${uptimeEveryLabel()} and tells you when it's back.`,
         severity: "critical",
         siteIds: [env.site.id],
         scope: env.id,
@@ -322,11 +330,25 @@ async function closeUnmonitored(deps: UptimeDeps, monitored: EnvRow[], at: Date)
     where: { endedAt: null, environmentId: { notIn: ids } },
     select: { environmentId: true },
   });
-  for (const { environmentId } of open) await endMonitoring(deps.db, environmentId, at);
+  for (const { environmentId } of open)
+    await endMonitoring(deps.db, environmentId, at, deps.notifier);
 }
 
-/** Close the open incident without an "up" alert and forget the failure streak. */
-export async function endMonitoring(db: Db, environmentId: string, at: Date): Promise<void> {
+/**
+ * Close the open incident without an "up" alert and forget the failure streak. The "site down"
+ * alert is closed too (when a notifier is given): nobody is watching the site any more, so it
+ * must not stay open and critical for ever (A225).
+ */
+export async function endMonitoring(
+  db: Db,
+  environmentId: string,
+  at: Date,
+  notifier?: Pick<UptimeDeps["notifier"], "observe">,
+): Promise<void> {
+  const open = await db.uptimeIncident.findFirst({
+    where: { environmentId, endedAt: null },
+    select: { environment: { select: { siteId: true } } },
+  });
   await db.uptimeIncident.updateMany({
     where: { environmentId, endedAt: null },
     data: { endedAt: at, endReason: "paused" },
@@ -335,6 +357,14 @@ export async function endMonitoring(db: Db, environmentId: string, at: Date): Pr
     where: { environmentId },
     data: { failures: 0, failingSince: null, incidentId: null },
   });
+  if (open)
+    await notifier?.observe?.({
+      kind: "uptime.down",
+      siteIds: [open.environment.siteId],
+      scope: environmentId,
+      ok: true,
+      note: "Uptime monitoring was switched off for this site",
+    });
 }
 
 /** Samples older than 30 days and incidents that ended over a year ago. */
@@ -533,7 +563,7 @@ export async function uptimeSummaries(
 
 // ---- Schedule ------------------------------------------------------------------------------
 
-/** Checks every site every 5 minutes (first run after `firstDelayMs`); returns a stop function. */
+/** Checks every site every minute (first run after `firstDelayMs`); returns a stop function. */
 export function startUptimeScheduler(
   deps: UptimeDeps,
   opts: { firstDelayMs?: number; intervalMs?: number } = {},

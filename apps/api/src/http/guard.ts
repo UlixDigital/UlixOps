@@ -1,5 +1,5 @@
 // Authentication and authorization for API routes that act on behalf of a signed-in user.
-import { can, type Permission, type SessionInfo } from "@ulixops/shared";
+import { canWith, type Permission, type SessionInfo } from "@ulixops/shared";
 import type { NextFunction, Request, Response } from "express";
 import { audit } from "../audit";
 import type { AuthService } from "../auth/service";
@@ -59,7 +59,8 @@ export async function permitted(
   deps: { db: Db; now: () => Date },
 ): Promise<boolean> {
   const { user } = sessionOf(req);
-  if (can(user.role, permission)) return true;
+  // A permission an owner switched off for this person is refused like one their role lacks.
+  if (canWith(user.role, user.blockedPermissions as Permission[], permission)) return true;
   await audit(
     deps.db,
     {

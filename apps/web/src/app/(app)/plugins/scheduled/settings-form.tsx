@@ -31,8 +31,8 @@ export function AutoUpdateSettingsForm({
   return (
     <ActionForm action={saveAutoUpdateSettingsAction} submitLabel="Save" variant="outline">
       <input type="hidden" name="siteId" value={siteId} />
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="grid gap-1.5">
+      <div className="grid items-start gap-4 sm:grid-cols-2">
+        <div className="grid content-start gap-1.5">
           <Label htmlFor="au-day">Day</Label>
           <Select
             id="au-day"
@@ -47,7 +47,7 @@ export function AutoUpdateSettingsForm({
             ))}
           </Select>
         </div>
-        <div className="grid gap-1.5">
+        <div className="grid content-start gap-1.5">
           <Label htmlFor="au-hour">Start at (UTC)</Label>
           <Select
             id="au-hour"

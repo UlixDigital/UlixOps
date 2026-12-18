@@ -50,6 +50,12 @@ export class PluginStore {
     await writeAtomically(file, data);
     return { storageKey, sha256 };
   }
+
+  /** Removes a content-addressed version ZIP (caller must ensure no PluginVersion still uses it). */
+  async removeVersion(storageKey: string): Promise<void> {
+    if (!/^versions\/[0-9a-f]{64}\.zip$/.test(storageKey)) throw new Error("invalid storage key");
+    await rm(path.join(this.root, storageKey), { force: true });
+  }
 }
 
 /** Write to a temporary name, then rename, so a reader never sees half a file. */

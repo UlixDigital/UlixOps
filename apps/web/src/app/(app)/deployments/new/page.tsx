@@ -1,12 +1,12 @@
 // Spec screen 9: deploy wizard — plugin + version, sites, rollout settings, review.
-import { can, PluginDetail, PluginList, RecordId, SiteList } from "@ulixops/shared";
+import { PluginDetail, PluginList, RecordId, SiteList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
-import Link from "next/link";
 import { NoAccess } from "@/components/no-access";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { DeployWizard } from "./wizard";
+import { BackLink } from "@/components/back-link";
 
 export const metadata: Metadata = { title: "New deployment · UlixOps" };
 
@@ -16,7 +16,7 @@ export default async function NewDeploymentPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { user } = await requireSession();
-  const canStart = can(user.role, "deploy.single") || can(user.role, "deploy.bulk.request");
+  const canStart = canUser(user, "deploy.single") || canUser(user, "deploy.bulk.request");
   if (!canStart) return <NoAccess role={user.role} what="starting deployments" />;
 
   const params = await searchParams;
@@ -71,9 +71,7 @@ export default async function NewDeploymentPage({
 
   return (
     <div className="grid max-w-3xl gap-4">
-      <Link href="/deployments" className="text-sm text-muted-foreground hover:text-foreground">
-        ← Deployments
-      </Link>
+      <BackLink href="/deployments">Deployments</BackLink>
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Deploy wizard</h1>
         <p className="text-sm text-muted-foreground">

@@ -27,6 +27,28 @@ function clean(message: string): string {
   return redact(message).slice(0, 500);
 }
 
+/** WP Engine SFTP often resets idle/pooled sockets; bubble these so the pool reconnects (A184). */
+export function isTransientSftpError(error: unknown): boolean {
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? String((error as { code: unknown }).code)
+      : "";
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ECONNABORTED" ||
+    code === "ETIMEDOUT" ||
+    code === "ECONNREFUSED" ||
+    message.includes("econnreset") ||
+    message.includes("epipe") ||
+    message.includes("unexpected end") ||
+    message.includes("connection reset") ||
+    message.includes("socket closed") ||
+    message.includes("not connected")
+  );
+}
+
 /** Join wpPath + relative path; RelPath already forbids `..` and absolute segments. */
 export function resolveUnderWp(wpPath: string, rel: string): string {
   const root = wpPath.replace(/\/$/, "");
@@ -73,6 +95,8 @@ export async function runSiteFiles(
   try {
     sftp = await session.sftp();
   } catch (error) {
+    // Let the Files pool drop a dead socket and retry (A181/A183/A184).
+    if (isTransientSftpError(error)) throw error;
     return fail(error instanceof Error ? error.message : String(error));
   }
 
@@ -92,10 +116,11 @@ export async function runSiteFiles(
         return await rename(sftp, target, op.from, op.to, session.hostKey, duration);
     }
   } catch (error) {
+    if (isTransientSftpError(error)) throw error;
     return fail(error instanceof Error ? error.message : String(error));
-  } finally {
-    sftp.close();
   }
+  // Keep the SFTP subsystem open on pooled SSH sessions (FileZilla-style). Session.close()
+  // tears it down when the pool evicts the socket.
 }
 
 async function listFiles(
@@ -111,19 +136,14 @@ async function listFiles(
   try {
     raw = await sftp.listDir(full);
   } catch (error) {
+    if (isTransientSftpError(error)) throw error;
     const code =
       error && typeof error === "object" && "code" in error
         ? String((error as { code: unknown }).code)
         : "";
     const message = error instanceof Error ? error.message : String(error);
-    const missing =
-      code === "ENOENT" ||
-      code === "2" ||
-      /no such file|not found/i.test(message);
-    const notDir =
-      code === "ENOTDIR" ||
-      code === "20" ||
-      /not a directory/i.test(message);
+    const missing = code === "ENOENT" || code === "2" || /no such file|not found/i.test(message);
+    const notDir = code === "ENOTDIR" || code === "20" || /not a directory/i.test(message);
     return {
       hostKeyMismatch: false,
       hostKey,

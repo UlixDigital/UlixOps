@@ -1,6 +1,6 @@
 // One Cloudflare domain (spec screen 15, A156): records with add / edit / delete, change
-// history, snapshots with rollback (approval), cache purge and the migration checklist.
-import { can, CfId, DnsZoneDetail, MANAGED_RECORD_TYPES } from "@ulixops/shared";
+// history, snapshots with rollback (approval), and cache purge.
+import { CfId, DnsZoneDetail, MANAGED_RECORD_TYPES, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -9,15 +9,20 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Label } from "@/components/ui/label";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
+import { ComingSoon } from "@/components/coming-soon";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { formatUtc, timeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { checklistAction, purgeAction, requestRollbackAction, syncZoneAction } from "../actions";
+import { purgeAction, requestRollbackAction, syncZoneAction } from "../actions";
 import { zoneStatusBadge } from "../zone-status";
 import { RecordForm } from "./record-form";
 import { RecordsTable } from "./records-table";
+import { PlanTag } from "@/components/plan-tag";
+import { buttonVariants } from "@/components/ui/button";
+import { CloudflareInsights } from "@/components/cloudflare-insights";
+import { BackLink } from "@/components/back-link";
 
-export const metadata: Metadata = { title: "DNS domain · UlixOps" };
+export const metadata: Metadata = { title: "Cloudflare domain · UlixOps" };
 
 const REASONS: Record<string, string> = {
   first: "First read",
@@ -35,7 +40,8 @@ export default async function ZonePage({
   params: Promise<{ zoneId: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const { user } = await requireSession();
+  const { user, org } = await requireSession();
+  if (!org.isPlatform) return <ComingSoon what="Cloudflare" />;
   const zoneId = CfId.safeParse((await params).zoneId);
   const editId = (await searchParams).edit;
   if (!zoneId.success) notFound();
@@ -46,10 +52,10 @@ export default async function ZonePage({
     if (res.error === "not_found") notFound();
     return <Notice tone="error">This domain couldn&apos;t be loaded. Refresh the page.</Notice>;
   }
-  const { zone, records, changes, snapshots, checklist, pendingRollback } = res.data;
-  const canManage = can(user.role, "dns.manage") && !zone.removed;
-  const canRefresh = can(user.role, "sites.refresh") && !zone.removed;
-  const canPurge = can(user.role, "site.emergency") && !zone.removed;
+  const { zone, records, changes, snapshots, pendingRollback } = res.data;
+  const canManage = canUser(user, "dns.manage") && !zone.removed;
+  const canRefresh = canUser(user, "sites.refresh") && !zone.removed;
+  const canPurge = canUser(user, "site.emergency") && !zone.removed;
   const zoneField = <input type="hidden" name="zoneId" value={zone.id} />;
   // ?edit=<record id> opens the edit panel above the table (A156).
   const editing =
@@ -63,19 +69,19 @@ export default async function ZonePage({
     <div className="grid gap-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="grid gap-1">
-          <Link href="/dns" className="text-xs text-muted-foreground hover:underline">
-            ← DNS
-          </Link>
+          <BackLink href="/dns">Cloudflare</BackLink>
           <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold tracking-tight break-all">
             {zone.name} {zoneStatusBadge(zone)}
           </h1>
           <p className="text-sm text-muted-foreground">
-            {zone.accountName ?? "Cloudflare"}
-            {zone.plan ? ` · ${zone.plan}` : ""}
+            {zone.accountName ?? "Cloudflare"} <PlanTag plan={zone.plan} />
             {zone.site && (
               <>
                 {" · site "}
-                <Link href={`/sites/${zone.site.id}`} className="text-link hover:underline">
+                <Link
+                  href={`/sites/${zone.site.id}`}
+                  className={buttonVariants({ variant: "outline", size: "sm" })}
+                >
                   {zone.site.name}
                 </Link>
               </>
@@ -110,6 +116,8 @@ export default async function ZonePage({
           the team did that, roll back to an earlier snapshot.
         </Notice>
       )}
+
+      {!zone.removed && <CloudflareInsights zoneId={zone.id} />}
 
       <Card>
         <CardHeader>
@@ -154,7 +162,7 @@ export default async function ZonePage({
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className={cn("grid gap-4 lg:grid-cols-2", canPurge && "xl:grid-cols-3")}>
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Snapshots</CardTitle>
@@ -257,65 +265,9 @@ export default async function ZonePage({
             )}
           </CardContent>
         </Card>
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Migration checklist</CardTitle>
-            <CardDescription>
-              For moving this domain onto Cloudflare. Steps marked automatic are read from
-              Cloudflare.
-              {zone.originalNameServers.length > 0 &&
-                ` Previous nameservers: ${zone.originalNameServers.join(", ")}.`}
-              {zone.nameServers.length > 0 &&
-                ` Cloudflare nameservers: ${zone.nameServers.join(", ")}.`}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <ul className="grid gap-2">
-              {checklist.map((step) => (
-                <li
-                  key={step.key}
-                  className="flex flex-wrap items-center justify-between gap-2 text-sm sm:flex-nowrap"
-                >
-                  <span className="flex min-w-0 flex-1 items-start gap-2">
-                    <span
-                      aria-hidden
-                      className={cn(
-                        "mt-0.5 grid size-4 shrink-0 place-items-center rounded-sm border text-[10px]",
-                        step.done ? "border-success bg-success/10 text-success" : "border-input",
-                      )}
-                    >
-                      {step.done ? "✓" : ""}
-                    </span>
-                    <span>
-                      {step.label}
-                      {step.auto && (
-                        <span className="ml-1 text-xs text-muted-foreground">(automatic)</span>
-                      )}
-                      <span className="sr-only">{step.done ? " — done" : " — not done"}</span>
-                    </span>
-                  </span>
-                  {canManage && !step.auto && (
-                    <ActionForm
-                      action={checklistAction}
-                      submitLabel={step.done ? "Undo" : "Mark done"}
-                      variant="outline"
-                    >
-                      {zoneField}
-                      <input type="hidden" name="key" value={step.key} />
-                      <input type="hidden" name="done" value={step.done ? "false" : "true"} />
-                    </ActionForm>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
 
         {canPurge && (
-          <Card>
+          <Card className="lg:col-span-2 xl:col-span-1">
             <CardHeader>
               <CardTitle className="text-base">Cloudflare cache</CardTitle>
               <CardDescription>

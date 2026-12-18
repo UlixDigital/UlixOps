@@ -1,6 +1,6 @@
 // Spec screen 6: Ulix Digital's custom plugins, their latest version, and how many production
 // sites run it (from each site's last inventory, Build Order step 6).
-import { can, PluginList } from "@ulixops/shared";
+import { PluginList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { NoAccess } from "@/components/no-access";
@@ -14,10 +14,11 @@ export const metadata: Metadata = { title: "Plugins · UlixOps" };
 
 export default async function PluginsPage() {
   const { user } = await requireSession();
-  if (!can(user.role, "plugins.view"))
+  if (!canUser(user, "plugins.view"))
     return <NoAccess role={user.role} what="the plugin registry" />;
   const res = await apiGet("/plugins", PluginList, await apiAuth());
-  const upload = can(user.role, "plugins.upload");
+  const upload = canUser(user, "plugins.upload");
+  const canDelete = canUser(user, "plugins.delete");
 
   return (
     <div className="grid gap-4">
@@ -26,7 +27,8 @@ export default async function PluginsPage() {
           <h1 className="text-xl font-semibold tracking-tight">Plugins</h1>
           <p className="text-sm text-muted-foreground">
             Ulix Digital&apos;s custom plugins. Site counts are production sites, from each
-            site&apos;s last inventory.
+            site&apos;s last inventory
+            {canDelete ? ". Super Admins can delete selected registry entries below." : "."}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -56,7 +58,7 @@ export default async function PluginsPage() {
           )}
         </div>
       ) : (
-        <RegistryTable plugins={res.data.plugins} />
+        <RegistryTable plugins={res.data.plugins} canDelete={canDelete} />
       )}
     </div>
   );

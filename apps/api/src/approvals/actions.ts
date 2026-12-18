@@ -127,13 +127,37 @@ const API_KEY_LABELS = {
   GOOGLE_DRIVE_CLIENT_SECRET: "Google Drive client secret",
   BACKUP_ENCRYPTION_KEY: "backup encryption key",
   CLOUDFLARE_API_TOKEN: "Cloudflare API token",
+  STRIPE_SECRET_KEY: "Stripe secret key",
+  JIRA_CONFIG: "Jira connection (site, email, token, project)",
+  SMTP_CONFIG: "email (SMTP) server settings",
+  WPENGINE_API_CONFIG: "WP Engine API user and password",
 } as const;
 
-/** Wraps an action so callers pass raw payloads; each action validates its own shape. */
+/** True when every id is a site of this company (A199). */
+async function allSitesInOrg(tx: Tx, orgId: string, siteIds: string[]): Promise<boolean> {
+  const unique = [...new Set(siteIds)];
+  const count = await tx.site.count({ where: { id: { in: unique }, orgId } });
+  return count === unique.length;
+}
+
+/** Hub-wide actions (DNS zones, integration keys) belong to the platform org only (A199). */
+async function isPlatformOrg(tx: Tx, orgId: string): Promise<boolean> {
+  const org = await tx.organization.findUnique({
+    where: { id: orgId },
+    select: { isPlatform: true },
+  });
+  return org?.isPlatform === true;
+}
+
+/**
+ * Wraps an action so callers pass raw payloads; each action validates its own shape. apply
+ * gets the request's orgId and acts only on that company's records: anything else makes the
+ * request out of date (A199).
+ */
 function defineAction<P extends { siteId: string }>(definition: {
   payload: z.ZodType<P>;
   describe: (payload: P, siteName: string) => string;
-  apply: (tx: Tx, payload: P) => Promise<boolean>;
+  apply: (tx: Tx, payload: P, orgId: string) => Promise<boolean>;
 }) {
   return {
     payload: definition.payload,
@@ -142,7 +166,8 @@ function defineAction<P extends { siteId: string }>(definition: {
       const parsed = definition.payload.safeParse(raw);
       return parsed.success ? definition.describe(parsed.data, siteName) : null;
     },
-    apply: (tx: Tx, raw: unknown) => definition.apply(tx, definition.payload.parse(raw)),
+    apply: (tx: Tx, raw: unknown, orgId: string) =>
+      definition.apply(tx, definition.payload.parse(raw), orgId),
   };
 }
 
@@ -160,10 +185,10 @@ export const APPROVAL_ACTIONS = {
       if (p.from.sshUser !== p.to.sshUser) parts.push(`user ${p.from.sshUser} → ${p.to.sshUser}`);
       return `${siteName} (${ENV_LABEL[p.kind]}): ${parts.join(", ")}`;
     },
-    async apply(tx: Tx, p: z.infer<typeof ConnectionChange>) {
+    async apply(tx: Tx, p: z.infer<typeof ConnectionChange>, orgId: string) {
       const serverChanged = p.from.sshHost !== p.to.sshHost || p.from.sshPort !== p.to.sshPort;
       const result = await tx.siteEnvironment.updateMany({
-        where: { siteId: p.siteId, kind: p.kind, ...p.from },
+        where: { siteId: p.siteId, site: { orgId }, kind: p.kind, ...p.from },
         data: { ...p.to, lastTestOk: null, ...(serverChanged ? { hostKey: null } : {}) },
       });
       return result.count === 1;
@@ -175,9 +200,9 @@ export const APPROVAL_ACTIONS = {
     describe(p: z.infer<typeof HostKeyReset>, siteName: string) {
       return `${siteName} (${ENV_LABEL[p.kind]}): forget pinned host key ${p.hostKey}`;
     },
-    async apply(tx: Tx, p: z.infer<typeof HostKeyReset>) {
+    async apply(tx: Tx, p: z.infer<typeof HostKeyReset>, orgId: string) {
       const result = await tx.siteEnvironment.updateMany({
-        where: { siteId: p.siteId, kind: p.kind, hostKey: p.hostKey },
+        where: { siteId: p.siteId, site: { orgId }, kind: p.kind, hostKey: p.hostKey },
         data: { hostKey: null, lastTestOk: null },
       });
       return result.count === 1;
@@ -189,9 +214,17 @@ export const APPROVAL_ACTIONS = {
     describe(p: z.infer<typeof DeployBulk>, siteName: string) {
       return `Deploy ${p.pluginSlug} ${p.version} to ${p.siteCount} production sites (incl. ${siteName})`;
     },
-    async apply(tx: Tx, p: z.infer<typeof DeployBulk>) {
+    async apply(tx: Tx, p: z.infer<typeof DeployBulk>, orgId: string) {
+      if (!(await allSitesInOrg(tx, orgId, [p.siteId, ...p.siteIds]))) return false;
       const result = await tx.deployment.updateMany({
-        where: { id: p.deploymentId, status: "PENDING_APPROVAL", approvalId: { not: null } },
+        where: {
+          id: p.deploymentId,
+          orgId,
+          status: "PENDING_APPROVAL",
+          approvalId: { not: null },
+          // Every target must be a site of the same company.
+          targets: { every: { site: { orgId } } },
+        },
         data: { status: "QUEUED" },
       });
       return result.count === 1;
@@ -206,9 +239,9 @@ export const APPROVAL_ACTIONS = {
     describe(_p: z.infer<typeof SiteArchive>, siteName: string) {
       return `Archive site ${siteName}`;
     },
-    async apply(tx: Tx, p: z.infer<typeof SiteArchive>) {
+    async apply(tx: Tx, p: z.infer<typeof SiteArchive>, orgId: string) {
       const result = await tx.site.updateMany({
-        where: { id: p.siteId, archived: false },
+        where: { id: p.siteId, orgId, archived: false },
         data: { archived: true },
       });
       return result.count === 1;
@@ -226,9 +259,9 @@ export const APPROVAL_ACTIONS = {
       ].filter(Boolean);
       return `${siteName} (${ENV_LABEL[p.kind]}): update ${parts.join(" and ")}`;
     },
-    async apply(tx: Tx, p: z.infer<typeof SiteBulkUpdate>) {
+    async apply(tx: Tx, p: z.infer<typeof SiteBulkUpdate>, orgId: string) {
       const site = await tx.site.findFirst({
-        where: { id: p.siteId, archived: false },
+        where: { id: p.siteId, orgId, archived: false },
         include: { environments: { where: { kind: p.kind } } },
       });
       return Boolean(site?.environments[0]?.hostKey);
@@ -250,13 +283,13 @@ export const APPROVAL_ACTIONS = {
             : ", changing the site address to this environment's";
       return `${siteName} (${ENV_LABEL[p.kind]}): restore ${RESTORE_SCOPE_LABELS[p.scope].toLowerCase()} from ${of} of ${p.backupAt.slice(0, 16).replace("T", " ")} UTC${moved}, after a safety copy`;
     },
-    async apply(tx: Tx, p: z.infer<typeof BackupRestore>) {
+    async apply(tx: Tx, p: z.infer<typeof BackupRestore>, orgId: string) {
       const result = await tx.fullRestore.updateMany({
         where: {
           id: p.restoreId,
           status: "PENDING_APPROVAL",
           source: { status: "READY" },
-          environment: { site: { archived: false } },
+          environment: { site: { orgId, archived: false } },
         },
         data: { status: "QUEUED" },
       });
@@ -271,8 +304,13 @@ export const APPROVAL_ACTIONS = {
       return `Switch PHP error logging on (WP_DEBUG + WP_DEBUG_LOG, never shown on pages) for ${p.environmentIds.length} site${p.environmentIds.length === 1 ? "" : "s"}: ${names}${more}`;
     },
     // Nothing to claim: the switch runs after the decision and checks each site itself.
-    async apply() {
-      return true;
+    // Every environment must belong to the request's company, else nothing runs (A199).
+    async apply(tx: Tx, p: z.infer<typeof DebugLogBulk>, orgId: string) {
+      const unique = [...new Set(p.environmentIds)];
+      const count = await tx.siteEnvironment.count({
+        where: { id: { in: unique }, site: { orgId } },
+      });
+      return count === unique.length;
     },
   }),
   "site.autoupdate.enable": defineAction({
@@ -290,12 +328,14 @@ export const APPROVAL_ACTIONS = {
       return `Switch scheduled updates on (patch and minor plugin/theme updates and WordPress maintenance releases, installed unattended with snapshot, health check and rollback) for ${p.siteIds.length} site${p.siteIds.length === 1 ? "" : "s"}: ${names}${more}. Weekly window: ${windows.slice(0, 3).join(", ")}${windows.length > 3 ? ", …" : ""}`;
     },
     // Switches the schedules on in the decision's transaction; the first run is the next window.
-    async apply(tx: Tx, p: z.infer<typeof AutoUpdateEnable>) {
+    async apply(tx: Tx, p: z.infer<typeof AutoUpdateEnable>, orgId: string) {
+      if (!(await allSitesInOrg(tx, orgId, [...p.siteIds, ...p.sites.map((s) => s.siteId)])))
+        return false;
       const at = new Date();
       let on = 0;
       for (const s of p.sites) {
         const live = await tx.site.findFirst({
-          where: { id: s.siteId, archived: false },
+          where: { id: s.siteId, orgId, archived: false },
           select: { id: true },
         });
         if (!live) continue;
@@ -321,7 +361,8 @@ export const APPROVAL_ACTIONS = {
     describe(p: z.infer<typeof DnsRollbackPayload>) {
       return `${p.zone}: roll the DNS records back to the snapshot of ${p.takenAt.slice(0, 16).replace("T", " ")} UTC`;
     },
-    async apply(tx: Tx, p: z.infer<typeof DnsRollbackPayload>) {
+    async apply(tx: Tx, p: z.infer<typeof DnsRollbackPayload>, orgId: string) {
+      if (!(await isPlatformOrg(tx, orgId))) return false;
       const result = await tx.dnsRollback.updateMany({
         where: { id: p.rollbackId, status: "PENDING_APPROVAL", zone: { removedAt: null } },
         data: { status: "APPROVED" },
@@ -334,8 +375,9 @@ export const APPROVAL_ACTIONS = {
     describe(p: z.infer<typeof ApiKeySet>) {
       return `Set the ${API_KEY_LABELS[p.kind]} (${p.kind}) in the vault`;
     },
-    async apply() {
-      return true;
+    // The integration keys are hub-wide: only the platform org may set them (A199).
+    async apply(tx: Tx, _p: z.infer<typeof ApiKeySet>, orgId: string) {
+      return isPlatformOrg(tx, orgId);
     },
   }),
 } as const;

@@ -155,6 +155,7 @@ describe.runIf(TEST_DATABASE_URL)("site inventory, actions and job logs (Postgre
           type: "site.inventory",
           checkUpdates: false,
           target: {
+            vaultScope: "platform",
             host: production.sshHost,
             port: 22,
             user: "shop",

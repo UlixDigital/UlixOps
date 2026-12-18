@@ -2,7 +2,6 @@ import {
   AlertList,
   ApprovalList,
   AuditPage,
-  can,
   DeploymentList,
   ErrorLogOverview,
   ExpiryOverview,
@@ -13,7 +12,9 @@ import {
   SiteList,
   UptimeOverview,
   VulnFindingList,
+  canUser,
 } from "@ulixops/shared";
+import { CircleAlert, CircleCheck } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import {
@@ -25,6 +26,7 @@ import {
   StatMeter,
   uptimeSegments,
 } from "@/components/dashboard/charts";
+import { LiveRefresh } from "@/app/(app)/deployments/[id]/live-refresh";
 import { StatCard } from "@/components/dashboard/stat-card";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { apiGet, apiHealthy } from "@/lib/api";
@@ -32,6 +34,7 @@ import { apiAuth, requireSession } from "@/lib/auth";
 import {
   attentionItems,
   auditCategory,
+  humanAction,
   avgUptimePercent24h,
   bucketExpiry,
   countByLabel,
@@ -82,9 +85,9 @@ function PanelLink({ href, children }: { href: string; children: ReactNode }) {
 }
 
 export default async function DashboardPage() {
-  const { user } = await requireSession();
-  const admin = can(user.role, "audit.view");
-  const canSites = can(user.role, "sites.view");
+  const { user, org } = await requireSession();
+  const admin = canUser(user, "audit.view");
+  const canSites = canUser(user, "sites.view");
   const clientViewer = isClientViewer(user.role);
   const auth = await apiAuth();
   const [
@@ -106,11 +109,11 @@ export default async function DashboardPage() {
     admin ? apiGet("/alerts?limit=20", AlertList, auth) : null,
     admin ? apiGet("/audit?limit=12", AuditPage, auth) : null,
     canSites ? apiGet("/sites", SiteList, auth) : null,
-    can(user.role, "approvals.decide") ? apiGet("/approvals", ApprovalList, auth) : null,
-    can(user.role, "deployments.view") ? apiGet("/deployments", DeploymentList, auth) : null,
+    canUser(user, "approvals.decide") ? apiGet("/approvals", ApprovalList, auth) : null,
+    canUser(user, "deployments.view") ? apiGet("/deployments", DeploymentList, auth) : null,
     canSites ? apiGet("/monitoring/expiry", ExpiryOverview, auth) : null,
     canSites ? apiGet("/monitoring/uptime", UptimeOverview, auth) : null,
-    canSites && !clientViewer
+    canSites && !clientViewer && org.isPlatform
       ? apiGet("/full-backups?status=READY&limit=1", FullBackupList, auth)
       : null,
     canSites ? apiGet("/vulnerabilities", VulnFindingList, auth) : null,
@@ -200,30 +203,87 @@ export default async function DashboardPage() {
 
   return (
     <div className="grid gap-6">
+      <LiveRefresh intervalMs={15_000} />
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Dashboard</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Dashboard</h1>
           <p className="text-sm text-muted-foreground">
-            Welcome{user.name ? `, ${user.name}` : ""}.{" "}
+            Welcome back{user.name ? `, ${user.name}` : ""}.{" "}
             {clientViewer && user.viewTag
-              ? `Viewing tag: ${user.viewTag}.`
-              : "Fleet health at a glance."}
+              ? `Showing the sites tagged “${user.viewTag}”.`
+              : "Here's how your sites are doing right now."}
           </p>
         </div>
         <span
           className={cn(
-            "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium",
-            healthy ? "bg-success/10 text-success" : "bg-destructive/10 text-destructive",
+            "glass-pill inline-flex items-center gap-1.5 border",
+            healthy
+              ? "border-success/30 bg-success/10 text-success"
+              : "border-destructive/30 bg-destructive/10 text-destructive",
           )}
         >
           <span aria-hidden className="size-1.5 rounded-full bg-current" />
-          API {healthy ? "healthy" : "unreachable"}
+          {healthy ? "All systems running" : "Hub can't reach its server"}
         </span>
       </div>
 
+      {canSites && sitesData && (
+        <section
+          aria-label="Health summary"
+          className={cn(
+            "flex items-start gap-3 rounded-2xl border px-5 py-4 backdrop-blur-xl",
+            attention.length === 0
+              ? "border-success/30 bg-success/5"
+              : attention.some((item) => item.tone === "bad")
+                ? "border-destructive/40 bg-destructive/5"
+                : "border-warning/40 bg-warning/5",
+          )}
+        >
+          {attention.length === 0 ? (
+            <CircleCheck aria-hidden className="mt-0.5 size-5 shrink-0 text-success" />
+          ) : (
+            <CircleAlert
+              aria-hidden
+              className={cn(
+                "mt-0.5 size-5 shrink-0",
+                attention.some((item) => item.tone === "bad") ? "text-destructive" : "text-warning",
+              )}
+            />
+          )}
+          <div className="grid min-w-0 gap-1">
+            <p className="font-medium">
+              {attention.length === 0
+                ? `All ${sitesData.sites.length} sites look healthy`
+                : `${attention.length} ${attention.length === 1 ? "thing needs" : "things need"} your attention`}
+            </p>
+            {attention.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                Everything is online, clean and up to date. Nothing needs you right now.
+              </p>
+            ) : (
+              <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+                {attention.slice(0, 4).map((item) => (
+                  <li key={item.id}>
+                    <Link href={item.href} className="underline-offset-2 hover:underline">
+                      {item.reason}
+                    </Link>
+                  </li>
+                ))}
+                {attention.length > 4 && (
+                  <li className="text-muted-foreground">and {attention.length - 4} more below</li>
+                )}
+              </ul>
+            )}
+          </div>
+        </section>
+      )}
+
       {canSites && (
         <>
-          <section aria-label="Overview" className="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <section
+            aria-label="Overview"
+            className="grid grid-cols-2 gap-3 sm:grid-cols-4 [&>*]:min-w-0"
+          >
             <StatCard
               label="Sites"
               value={fmt(sitesData?.sites.length ?? null)}
@@ -231,44 +291,44 @@ export default async function DashboardPage() {
               href="/sites"
             />
             <StatCard
-              label="Sites down"
+              label="Sites offline"
               value={fmt(down)}
-              hint="Production, every 5 min"
+              hint="Checked every minute"
               tone={toneForCount(down, { warnAt: 1, badAt: 1 })}
               href="/monitoring/uptime"
             />
             <StatCard
-              label="Open vulns"
+              label="Security issues"
               value={fmt(openVulnCount)}
-              hint="Current open findings"
+              hint="Known weaknesses still open"
               tone={toneForCount(openVulnCount, { warnAt: 1, badAt: 1 })}
               href="/security"
             />
             <StatCard
-              label="Updates pending"
+              label="Updates waiting"
               value={fmt(updates)}
-              hint="Core, plugins, themes"
+              hint="WordPress, plugins and themes"
               tone={toneForCount(updates, { warnAt: 1, badAt: 20 })}
               href="/plugins"
             />
             <StatCard
-              label="Outdated PHP"
+              label="Old PHP versions"
               value={fmt(phpOut)}
-              hint="EOL or ending ≤ 6 months"
+              hint="Unsupported or ending within 6 months"
               tone={toneForCount(phpOut, { warnAt: 1, badAt: 1 })}
               href="/sites"
             />
             <StatCard
-              label="Expiring soon"
+              label="Renewals due"
               value={fmt(expiringSoon)}
-              hint="SSL & domains ≤ 30 days"
+              hint="SSL or domain ending within 30 days"
               tone={toneForCount(expiringSoon, { warnAt: 1, badAt: 1 })}
               href="/monitoring/ssl"
             />
             <StatCard
-              label="Infected / changed"
+              label="Malware or changed files"
               value={fmt(securityProblems)}
-              hint="Malware + integrity"
+              hint="Sites needing a security look"
               tone={toneForCount(securityProblems, { warnAt: 1, badAt: 1 })}
               href="/security/malware"
             />
@@ -277,12 +337,15 @@ export default async function DashboardPage() {
               value={
                 newestBackup ? timeAgo(newestBackup.finishedAt ?? newestBackup.startedAt) : "—"
               }
-              hint="Newest ready on Drive"
+              hint="Saved safely on Google Drive"
               href="/backups"
             />
           </section>
 
-          <section aria-label="Health charts" className="grid gap-4 lg:grid-cols-2">
+          <section
+            aria-label="Health charts"
+            className="grid gap-4 md:grid-cols-2 2xl:grid-cols-4 [&>*]:min-w-0"
+          >
             <Card>
               <CardHeader className="flex flex-row items-start justify-between gap-3">
                 <div className="grid gap-1">
@@ -293,7 +356,7 @@ export default async function DashboardPage() {
                 </div>
                 <PanelLink href="/monitoring/uptime">Open</PanelLink>
               </CardHeader>
-              <CardContent className="grid gap-4 sm:grid-cols-[auto_1fr] sm:items-center">
+              <CardContent className="grid gap-4 min-[480px]:grid-cols-[auto_1fr] min-[480px]:items-center 2xl:grid-cols-1 2xl:justify-items-start">
                 {uptimeCounts ? (
                   <>
                     <RingStat
@@ -347,7 +410,7 @@ export default async function DashboardPage() {
                 </div>
                 <PanelLink href="/monitoring/ssl">Open</PanelLink>
               </CardHeader>
-              <CardContent className="grid gap-4 sm:grid-cols-[auto_1fr] sm:items-center">
+              <CardContent className="grid gap-4 min-[480px]:grid-cols-[auto_1fr] min-[480px]:items-center 2xl:grid-cols-1 2xl:justify-items-start">
                 {expiryBuckets ? (
                   <>
                     <RingStat
@@ -418,7 +481,7 @@ export default async function DashboardPage() {
                 </div>
                 <PanelLink href="/security/malware">Open</PanelLink>
               </CardHeader>
-              <CardContent className="grid gap-4 sm:grid-cols-2">
+              <CardContent className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-4 [&>*]:min-w-0">
                 {malwareData ? (
                   <div className="grid gap-3">
                     <RingStat
@@ -482,7 +545,7 @@ export default async function DashboardPage() {
               </CardContent>
             </Card>
 
-            <Card>
+            <Card className="md:col-span-2">
               <CardHeader className="flex flex-row items-start justify-between gap-3">
                 <div className="grid gap-1">
                   <CardTitle className="text-base">PHP errors (24 h)</CardTitle>
@@ -507,11 +570,11 @@ export default async function DashboardPage() {
               </CardContent>
             </Card>
 
-            <Card>
+            <Card className="md:col-span-2">
               <CardHeader className="flex flex-row items-start justify-between gap-3">
                 <div className="grid gap-1">
                   <CardTitle className="text-base">Needs attention</CardTitle>
-                  <CardDescription>Highest-priority open problems</CardDescription>
+                  <CardDescription>The most important open problems</CardDescription>
                 </div>
               </CardHeader>
               <CardContent className="grid gap-4">
@@ -522,7 +585,7 @@ export default async function DashboardPage() {
                   hint={
                     attention.length === 0
                       ? "Nothing urgent right now"
-                      : "Down, malware, integrity, critical vulns, expiry, PHP"
+                      : "Outages, malware, changed files, urgent weaknesses, renewals"
                   }
                   tone={toneForCount(attention.length, { warnAt: 1, badAt: 3 })}
                 />
@@ -550,7 +613,7 @@ export default async function DashboardPage() {
         </>
       )}
 
-      <section aria-label="Ops" className="grid gap-4 lg:grid-cols-2">
+      <section aria-label="Ops" className="grid gap-4 md:grid-cols-2 2xl:grid-cols-4 [&>*]:min-w-0">
         <Card>
           <CardHeader className="flex flex-row items-start justify-between gap-3">
             <div className="grid gap-1">
@@ -561,7 +624,7 @@ export default async function DashboardPage() {
                   : "Recent rollout status"}
               </CardDescription>
             </div>
-            {can(user.role, "deployments.view") && <PanelLink href="/deployments">All</PanelLink>}
+            {canUser(user, "deployments.view") && <PanelLink href="/deployments">All</PanelLink>}
           </CardHeader>
           <CardContent className="grid gap-4">
             {deployStatusRows.length > 0 ? (
@@ -684,23 +747,23 @@ export default async function DashboardPage() {
         )}
 
         {admin && (
-          <Card>
+          <Card className="min-w-0">
             <CardHeader className="flex flex-row items-start justify-between gap-3">
               <div className="grid gap-1">
                 <CardTitle className="text-base">Recent activity</CardTitle>
-                <CardDescription>Audit log by category</CardDescription>
+                <CardDescription>Who did what, newest first</CardDescription>
               </div>
               <PanelLink href="/audit">View all</PanelLink>
             </CardHeader>
-            <CardContent className="grid gap-4">
+            <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-4">
               {activityCats.length > 0 ? (
                 <>
                   <CountBars rows={activityCats} ariaLabel="Audit actions by category" />
-                  <ul className="grid gap-2 border-t pt-3 text-sm">
+                  <ul className="grid grid-cols-[minmax(0,1fr)] gap-2 border-t pt-3 text-sm">
                     {activityRows.slice(0, 5).map((entry) => (
                       <li key={entry.id} className="flex justify-between gap-3">
                         <span className="min-w-0 truncate">
-                          <span className="font-mono text-xs">{entry.action}</span>
+                          <span className="text-sm">{humanAction(entry.action)}</span>
                           <span className="text-muted-foreground">
                             {" "}
                             · {entry.user?.email ?? "system"}

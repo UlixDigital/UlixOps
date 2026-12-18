@@ -1,9 +1,12 @@
 // Site registry (spec 6.1, screens 3-5): add, edit, archive, and "Test connection" via the runner.
+import { targetNotAllowed } from "./target-guard";
 import {
   CreateSiteRequest,
   type EnvironmentInput,
   EnvKind,
   type EnvironmentView,
+  FilesProtocol,
+  normalizeFilesLogonKind,
   RecordId,
   SiteTestResult,
   type SiteView,
@@ -14,14 +17,16 @@ import {
 import { type Request, type Response, Router } from "express";
 import { raiseAlert } from "../alerts";
 import { requestApproval, selfApproveIfAllowed } from "../approvals/routes";
+import { withinSiteLimit } from "../orgs/limits";
 import { audit } from "../audit";
 import type { Db } from "../db";
 import type { Prisma, SiteEnvironment, SiteInventory } from "../generated/prisma/client";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
-import { canAccessSite, siteWhereForUser } from "./access";
+import { findSiteForUser, siteWhereForUser } from "./access";
 import { inventorySummary } from "./operations";
+import { sshTargetOf } from "./ssh-target";
 import { uptimeSummaries } from "../monitoring/uptime";
 import { vulnSummaries } from "../vulnerabilities/routes";
 
@@ -50,6 +55,7 @@ function environmentView(
     sshUser: env.sshUser,
     wpPath: env.wpPath,
     credentialRef: env.credentialRef,
+    wpCliPhp: env.wpCliPhp ?? null,
     hostKey: env.hostKey,
     lastTestAt: env.lastTestAt?.toISOString() ?? null,
     lastTestOk: env.lastTestOk,
@@ -64,16 +70,18 @@ function environmentView(
     ...(vulnerabilities ? { vulnerabilities } : {}),
     ...(uptime ? { uptime } : {}),
     filesSftp: (() => {
-      const authKind = env.filesSftpAuthKind === "password" ? "password" : "key";
+      const logonType = normalizeFilesLogonKind(env.filesSftpAuthKind);
+      const protocol = FilesProtocol.safeParse(env.filesSftpProtocol ?? null);
       return {
         enabled: Boolean(env.filesSftpHost && env.filesSftpUser && env.filesSftpPath),
+        protocol: protocol.success ? protocol.data : env.filesSftpHost ? "sftp" : null,
         host: env.filesSftpHost,
         port: env.filesSftpPort,
         user: env.filesSftpUser,
         path: env.filesSftpPath,
-        authKind,
-        credentialRef: authKind === "key" ? env.filesSftpCredentialRef : null,
-        passwordSet: authKind === "password" && Boolean(env.filesSftpCredentialRef),
+        logonType,
+        credentialRef: logonType === "key" ? env.filesSftpCredentialRef : null,
+        passwordSet: logonType === "normal" && Boolean(env.filesSftpCredentialRef),
         hostKeyPinned: Boolean(env.filesSftpHostKey),
       };
     })(),
@@ -103,9 +111,9 @@ export function sitesRouter(deps: SitesDeps): Router {
   const canView = authorize("sites.view", deps);
   const canManage = authorize("sites.manage", deps);
 
-  async function pendingCounts(siteIds: string[]) {
+  async function pendingCounts(orgId: string, siteIds: string[]) {
     const pending = await db.approvalRequest.findMany({
-      where: { status: "PENDING" },
+      where: { orgId, status: "PENDING" },
       select: { payload: true },
     });
     const counts = new Map<string, number>();
@@ -117,8 +125,11 @@ export function sitesRouter(deps: SitesDeps): Router {
     return counts;
   }
 
-  async function views(sites: SiteWithEnvironments[]): Promise<SiteView[]> {
-    const counts = await pendingCounts(sites.map((s) => s.id));
+  async function views(orgId: string, sites: SiteWithEnvironments[]): Promise<SiteView[]> {
+    const counts = await pendingCounts(
+      orgId,
+      sites.map((s) => s.id),
+    );
     const vulns = await vulnSummaries(
       db,
       sites.flatMap((s) => s.environments.map((e) => e.id)),
@@ -133,6 +144,7 @@ export function sitesRouter(deps: SitesDeps): Router {
       name: site.name,
       url: site.url,
       host: site.host,
+      platform: site.platform,
       tags: site.tags,
       archived: site.archived,
       createdAt: site.createdAt.toISOString(),
@@ -146,9 +158,9 @@ export function sitesRouter(deps: SitesDeps): Router {
   async function load(req: Request, res: Response): Promise<SiteWithEnvironments | null> {
     const id = RecordId.safeParse(req.params.id);
     const site = id.success
-      ? await db.site.findUnique({ where: { id: id.data }, include: withEnvironments })
+      ? await findSiteForUser(db, sessionOf(req).user, id.data, withEnvironments)
       : null;
-    if (!site || !canAccessSite(sessionOf(req).user, site)) {
+    if (!site) {
       res.status(404).json({ error: "not_found" });
       return null;
     }
@@ -183,7 +195,7 @@ export function sitesRouter(deps: SitesDeps): Router {
       include: withEnvironments,
       orderBy: { name: "asc" },
     });
-    res.json({ sites: await views(sites) });
+    res.json({ sites: await views(sessionOf(req).user.orgId, sites) });
   });
 
   router.post("/", canManage, async (req, res) => {
@@ -192,8 +204,13 @@ export function sitesRouter(deps: SitesDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const { name, host, tags, production, staging } = body.data;
-    if (await db.site.findUnique({ where: { url: production.url } })) {
+    const { name, host, platform, tags, production, staging } = body.data;
+    const { orgId } = sessionOf(req).user;
+    if (targetNotAllowed(sessionOf(req).org, [production, ...(staging ? [staging] : [])])) {
+      res.status(400).json({ error: "host_not_allowed" });
+      return;
+    }
+    if (await db.site.findUnique({ where: { orgId_url: { orgId, url: production.url } } })) {
       res.status(409).json({ error: "url_taken" });
       return;
     }
@@ -201,23 +218,38 @@ export function sitesRouter(deps: SitesDeps): Router {
       { kind: "PRODUCTION" as const, ...production },
       ...(staging ? [{ kind: "STAGING" as const, ...staging }] : []),
     ];
-    const site = await db.site.create({
-      data: { name, url: production.url, host, tags, environments: { create: envs } },
-      include: withEnvironments,
-    });
+    const created = await withinSiteLimit(db, orgId, (tx) =>
+      tx.site.create({
+        data: {
+          orgId,
+          name,
+          url: production.url,
+          host,
+          platform,
+          tags,
+          environments: { create: envs },
+        },
+        include: withEnvironments,
+      }),
+    );
+    if (!created.ok) {
+      res.status(403).json({ error: "site_limit_reached", limit: created.limit });
+      return;
+    }
+    const site = created.value;
     await record(req, "site.create", site.id, "success", {
       name,
       host,
       environments: envs.map((e) => e.kind),
     });
-    const [view] = await views([site]);
+    const [view] = await views(sessionOf(req).user.orgId, [site]);
     res.status(201).json(view);
   });
 
   router.get("/:id", canView, async (req, res) => {
     const site = await load(req, res);
     if (!site) return;
-    const [view] = await views([site]);
+    const [view] = await views(sessionOf(req).user.orgId, [site]);
     res.json(view);
   });
 
@@ -229,9 +261,20 @@ export function sitesRouter(deps: SitesDeps): Router {
     }
     const site = await load(req, res);
     if (!site) return;
-    const { name, host, tags, production, staging } = body.data;
+    const { name, host, platform, tags, production, staging } = body.data;
+    if (
+      targetNotAllowed(sessionOf(req).org, [
+        ...(production ? [production] : []),
+        ...(staging ? [staging] : []),
+      ])
+    ) {
+      res.status(400).json({ error: "host_not_allowed" });
+      return;
+    }
     if (production && production.url !== site.url) {
-      const taken = await db.site.findUnique({ where: { url: production.url } });
+      const taken = await db.site.findUnique({
+        where: { orgId_url: { orgId: site.orgId, url: production.url } },
+      });
       if (taken && taken.id !== site.id) {
         res.status(409).json({ error: "url_taken" });
         return;
@@ -245,13 +288,19 @@ export function sitesRouter(deps: SitesDeps): Router {
       if (!site) return;
       if (!env) {
         // A new environment is like registering a site: no approval needed.
-        await db.siteEnvironment.create({ data: { siteId: site.id, kind, ...input } });
+        await db.siteEnvironment.create({
+          data: { siteId: site.id, orgId: site.orgId, kind, ...input },
+        });
         changes.push(`${kind.toLowerCase()} added`);
         return;
       }
       await db.siteEnvironment.update({
         where: { id: env.id },
-        data: { url: input.url, wpPath: input.wpPath },
+        data: {
+          url: input.url,
+          wpPath: input.wpPath,
+          wpCliPhp: input.wpCliPhp ?? null,
+        },
       });
       const from = {
         sshHost: env.sshHost,
@@ -303,6 +352,7 @@ export function sitesRouter(deps: SitesDeps): Router {
       data: {
         ...(name ? { name } : {}),
         ...(host ? { host } : {}),
+        ...(platform ? { platform } : {}),
         ...(tags ? { tags } : {}),
         ...(production ? { url: production.url } : {}),
       },
@@ -310,7 +360,12 @@ export function sitesRouter(deps: SitesDeps): Router {
     if (production) await updateEnvironment("PRODUCTION", production);
     if (staging) await updateEnvironment("STAGING", staging);
     if (staging === null && site.environments.some((e) => e.kind === "STAGING")) {
-      await db.siteEnvironment.deleteMany({ where: { siteId: site.id, kind: "STAGING" } });
+      const stg = site.environments.find((e) => e.kind === "STAGING");
+      if (stg) {
+        // Deploy history used to block this delete (DeploymentTarget had no ON DELETE CASCADE, A188).
+        await db.deploymentTarget.deleteMany({ where: { environmentId: stg.id } });
+        await db.siteEnvironment.delete({ where: { id: stg.id } });
+      }
       changes.push("staging removed");
     }
     await record(req, "site.update", site.id, "success", {
@@ -322,7 +377,7 @@ export function sitesRouter(deps: SitesDeps): Router {
       where: { id: site.id },
       include: withEnvironments,
     });
-    const [view] = await views([updated]);
+    const [view] = await views(site.orgId, [updated]);
     res.json({ site: view, approvalsRequested });
   });
 
@@ -370,7 +425,13 @@ export function sitesRouter(deps: SitesDeps): Router {
       res.status(409).json({ error: "out_of_date" });
       return;
     }
-    await db.site.update({ where: { id: site.id }, data: { archived: false } });
+    const restored = await withinSiteLimit(db, site.orgId, (tx) =>
+      tx.site.update({ where: { id: site.id }, data: { archived: false } }),
+    );
+    if (!restored.ok) {
+      res.status(403).json({ error: "site_limit_reached", limit: restored.limit });
+      return;
+    }
     await record(req, "site.restore", site.id, "success");
     res.json({ ok: true });
   });
@@ -389,12 +450,8 @@ export function sitesRouter(deps: SitesDeps): Router {
     if (!found) return;
     const { site, env } = found;
     const target = {
-      host: env.sshHost,
-      port: env.sshPort,
-      user: env.sshUser,
-      wpPath: env.wpPath,
-      credentialRef: env.credentialRef,
-      hostKey: env.hostKey,
+      ...sshTargetOf(env),
+      ...(site.platform === "CUSTOM" ? { sitePlatform: "custom" as const } : {}),
     };
     // WP Engine: also try the legacy /home/wpe-user/sites path (A107).
     const wpPathCandidates =
@@ -420,11 +477,13 @@ export function sitesRouter(deps: SitesDeps): Router {
         lastTestOk: result.ok,
         lastTestError: result.ok ? null : firstFailure,
         ...(result.ok
-          ? {
-              wpVersion: result.wpVersion,
-              phpVersion: result.phpVersion,
-              wpCliVersion: result.wpCliVersion,
-            }
+          ? site.platform === "CUSTOM"
+            ? { wpVersion: null, wpCliVersion: null, phpVersion: result.phpVersion }
+            : {
+                wpVersion: result.wpVersion,
+                phpVersion: result.phpVersion,
+                wpCliVersion: result.wpCliVersion,
+              }
           : {}),
         ...(hostKeyPinned ? { hostKey: result.hostKey } : {}),
         ...(pathUpdated ? { wpPath: pathUpdated } : {}),

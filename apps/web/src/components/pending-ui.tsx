@@ -1,107 +1,55 @@
 "use client";
-import { type ComponentProps, type ReactNode, useEffect, useState } from "react";
-import { useFormStatus } from "react-dom";
+import type { ComponentProps, ReactNode } from "react";
+import { createPortal, useFormStatus } from "react-dom";
 import { Button } from "@/components/ui/button";
+import { BrandLogoFill, BrandProgress } from "@/components/brand-progress";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
-/** Asymptotic estimate: climbs toward 99% while the server action is still pending (A101). */
-function estimatePercent(elapsedMs: number, expectedMs: number): number {
-  if (elapsedMs <= 0) return 0;
-  return Math.min(99, Math.round(100 * (1 - Math.exp(-elapsedMs / expectedMs))));
-}
-
-function ProgressRing({ percent, label }: { percent: number; label: string }) {
-  const size = 56;
-  const stroke = 4;
-  const r = (size - stroke) / 2;
-  const c = 2 * Math.PI * r;
-  const offset = c * (1 - percent / 100);
-  return (
-    <div className="relative size-14" role="progressbar" aria-valuenow={percent} aria-label={label}>
-      <svg width={size} height={size} className="-rotate-90" aria-hidden>
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={r}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={stroke}
-          className="text-muted"
-        />
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={r}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={stroke}
-          strokeLinecap="round"
-          strokeDasharray={c}
-          strokeDashoffset={offset}
-          className="text-primary transition-[stroke-dashoffset] duration-200"
-        />
-      </svg>
-      <span className="absolute inset-0 flex items-center justify-center text-xs font-semibold tabular-nums">
-        {percent}%
-      </span>
-    </div>
-  );
-}
-
 /**
- * Full-screen popup with an estimated percentage while a long action runs.
- * The % is time-based (not byte progress): site jobs finish in one server-action wait (A101).
+ * Full-screen Liquid Fill Loader while a long action runs (A243, A250). With a known `progress`
+ * count the logo fills by it and the branded bar sits under it; otherwise the logo alone loops.
  */
 export function BusyOverlay({
   pending,
   label = "Working…",
-  expectedMs = 30_000,
-  showPercent = true,
+  progress,
 }: {
   pending: boolean;
   label?: string;
-  /** Typical duration used for the asymptotic estimate. */
-  expectedMs?: number;
-  /** Passkeys / short waits can hide the fake %. */
-  showPercent?: boolean;
+  /** Known count (e.g. sites done of total): shows the branded bar under the logo instead of the label (A244). */
+  progress?: { done: number; total: number; label?: string };
 }) {
-  const [elapsedMs, setElapsedMs] = useState(0);
-
-  useEffect(() => {
-    if (!pending || !showPercent) {
-      setElapsedMs(0);
-      return;
-    }
-    const started = Date.now();
-    setElapsedMs(0);
-    const id = window.setInterval(() => setElapsedMs(Date.now() - started), 200);
-    return () => window.clearInterval(id);
-  }, [pending, showPercent]);
-
   if (!pending) return null;
-  const percent = showPercent ? estimatePercent(elapsedMs, expectedMs) : null;
-  return (
+  // Portalled to <body>: cards use backdrop-filter and transforms, which would otherwise make a
+  // `fixed` overlay cover only the card. The logo animation is made for a dark backdrop (white
+  // "Ulix"), so the scrim is dark in light and dark mode; the animation itself is transparent, so
+  // there is no panel. Plain <img>: next/image would not animate it.
+  return createPortal(
     <div
-      role="alert"
+      role="status"
       aria-busy="true"
-      aria-live="assertive"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-[1px]"
+      aria-live="polite"
+      aria-label={label}
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-4 text-white backdrop-blur-[2px]"
     >
-      <div className="flex min-w-[12rem] flex-col items-center gap-3 rounded-lg border bg-popover px-8 py-6 text-popover-foreground shadow-sm">
-        {percent !== null ? (
-          <ProgressRing percent={percent} label={label} />
-        ) : (
-          <Spinner className="size-10" label={label} />
-        )}
-        <p className="text-sm font-medium">
-          {label}
-          {percent !== null ? (
-            <span className="ml-1 tabular-nums text-muted-foreground">{percent}%</span>
-          ) : null}
-        </p>
-      </div>
-    </div>
+      {progress ? (
+        <>
+          <BrandLogoFill done={progress.done} total={progress.total} />
+          <BrandProgress
+            done={progress.done}
+            total={progress.total}
+            label={progress.label}
+            className="-mt-7"
+          />
+        </>
+      ) : (
+        // No known count: the logo alone, filling and repeating. No text; the label is only
+        // announced to screen readers (aria-label on this status region).
+        <BrandLogoFill />
+      )}
+    </div>,
+    document.body,
   );
 }
 
@@ -109,24 +57,9 @@ export function BusyOverlay({
  * Shows BusyOverlay while the parent form is submitting (useFormStatus).
  * Place inside any `<form>`.
  */
-export function FormPendingOverlay({
-  label = "Working…",
-  expectedMs,
-  showPercent,
-}: {
-  label?: string;
-  expectedMs?: number;
-  showPercent?: boolean;
-}) {
+export function FormPendingOverlay({ label = "Working…" }: { label?: string }) {
   const { pending } = useFormStatus();
-  return (
-    <BusyOverlay
-      pending={pending}
-      label={label}
-      expectedMs={expectedMs}
-      showPercent={showPercent}
-    />
-  );
+  return <BusyOverlay pending={pending} label={label} />;
 }
 
 /** Submit button that shows a spinner while the form is pending. */
@@ -145,12 +78,13 @@ export function PendingSubmit({
   return (
     <Button
       type="submit"
-      disabled={pending || props.disabled}
       variant={variant}
       size={size}
       className={cn(className)}
-      aria-busy={pending}
       {...props}
+      // After the spread, so a caller's `disabled={false}` cannot re-enable it while pending.
+      disabled={pending || props.disabled}
+      aria-busy={pending}
     >
       {pending ? (
         <>

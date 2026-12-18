@@ -18,6 +18,7 @@ export const REPORT_ISSUE_KINDS = [
   "uptime.down",
   "visual.changed",
   "visual.failed",
+  "visual.broken",
 ] as const satisfies readonly NotificationEvent[];
 
 export type ReportIssueKind = (typeof REPORT_ISSUE_KINDS)[number];
@@ -79,6 +80,57 @@ export function monthLabelUtc(start: Date): string {
   return start.toLocaleString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
 }
 
+const DAY_MS = 24 * 60 * 60_000;
+/** Longest range a report may cover. */
+export const REPORT_RANGE_MAX_DAYS = 366;
+
+function utcDay(year: number, month: number, day: number): Date {
+  return new Date(Date.UTC(year, month, day));
+}
+
+/** Inclusive UTC dates `YYYY-MM-DD` → [start, end) . */
+export function reportRangeFromDays(
+  from: string,
+  to: string,
+  now: Date = new Date(),
+): { ok: true; start: Date; end: Date } | { ok: false; error: string } {
+  const fromM = /^(\d{4})-(\d{2})-(\d{2})$/.exec(from);
+  const toM = /^(\d{4})-(\d{2})-(\d{2})$/.exec(to);
+  if (!fromM || !toM) return { ok: false, error: "Use a start date and an end date." };
+  const start = utcDay(Number(fromM[1]), Number(fromM[2]) - 1, Number(fromM[3]));
+  const endDay = utcDay(Number(toM[1]), Number(toM[2]) - 1, Number(toM[3]));
+  if (start.toISOString().slice(0, 10) !== from || endDay.toISOString().slice(0, 10) !== to) {
+    return { ok: false, error: "That date is not a real calendar day." };
+  }
+  if (endDay < start) return { ok: false, error: "The end date is before the start date." };
+  const end = new Date(endDay.getTime() + DAY_MS);
+  const days = (end.getTime() - start.getTime()) / DAY_MS;
+  if (days > REPORT_RANGE_MAX_DAYS) {
+    return { ok: false, error: "Pick a range of 366 days or less." };
+  }
+  const today = utcDay(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  if (start > today) return { ok: false, error: "The start date is in the future." };
+  if (endDay > today) return { ok: false, error: "The end date is in the future." };
+  return { ok: true, start, end };
+}
+
+/** "October 2026" for a full month, otherwise "1 Nov 2026 – 27 Nov 2026". `end` is exclusive. */
+export function reportRangeLabel(start: Date, endExclusive: Date): string {
+  const month = monthWindowUtc(start);
+  if (month.start.getTime() === start.getTime() && month.end.getTime() === endExclusive.getTime()) {
+    return monthLabelUtc(start);
+  }
+  const fmt = (d: Date) =>
+    d.toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+  const last = new Date(endExclusive.getTime() - 1);
+  return `${fmt(start)} – ${fmt(last)}`;
+}
+
 /** Compact duration for report tables: "18m", "2h 28m", "3d 4h", "3d so far". */
 export function formatDurationMs(ms: number, opts?: { ongoing?: boolean }): string {
   const ongoing = opts?.ongoing === true;
@@ -133,8 +185,62 @@ export const ReportOps = z.object({
   downtimeMinutes: z.number().int().nonnegative(),
   sslExpiresAt: iso.nullable(),
   domainExpiresAt: iso.nullable(),
+  /** Current production inventory, when a report is built (absent on older reports). */
+  wpVersion: z.string().max(40).nullable().optional(),
+  phpVersion: z.string().max(40).nullable().optional(),
+  phpSupport: z.enum(["supported", "security", "ending", "eol", "unknown"]).nullable().optional(),
+  updatesAvailable: z.number().int().nonnegative().optional(),
+  /** Share of successful checks per UTC day, for the uptime chart (A221). Days with no checks are left out. */
+  uptimeDaily: z
+    .array(
+      z.object({
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        percent: z.number().min(0).max(100),
+      }),
+    )
+    .max(370)
+    .optional(),
 });
 export type ReportOps = z.infer<typeof ReportOps>;
+
+/** Cloudflare traffic and security for the site's domain (A220). Absent when there is no zone. */
+export const ReportCloudflare = z.object({
+  zoneName: z.string().max(253),
+  plan: z.string().max(60).nullable(),
+  /** Days of the period Cloudflare analytics could supply (it keeps about a month). */
+  daysCovered: z.number().int().nonnegative(),
+  daysInPeriod: z.number().int().positive(),
+  requests: z.number().nonnegative(),
+  bytes: z.number().nonnegative(),
+  /** 0 to 1, or null with no requests. */
+  cacheRatio: z.number().min(0).max(1).nullable(),
+  threats: z.number().nonnegative(),
+  uniques: z.number().nonnegative(),
+  /** Security settings Cloudflare reported; null when the token could not read them. */
+  /** One entry per day Cloudflare could supply, for the traffic charts. */
+  days: z
+    .array(
+      z.object({
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        requests: z.number().nonnegative(),
+        cachedRequests: z.number().nonnegative(),
+        bytes: z.number().nonnegative(),
+        threats: z.number().nonnegative(),
+        uniques: z.number().nonnegative(),
+      }),
+    )
+    .max(370)
+    .optional(),
+  posture: z
+    .object({
+      total: z.number().int().nonnegative(),
+      good: z.number().int().nonnegative(),
+      attention: z.number().int().nonnegative(),
+      issues: z.array(z.string().max(200)).max(8),
+    })
+    .nullable(),
+});
+export type ReportCloudflare = z.infer<typeof ReportCloudflare>;
 
 export const ReportSummary = z.object({
   siteId: id,
@@ -158,6 +264,8 @@ export const ReportSummary = z.object({
   }),
   issues: z.array(ReportIssue).max(200),
   ops: ReportOps,
+  /** Older reports and sites outside Cloudflare have none. */
+  cloudflare: ReportCloudflare.nullable().optional(),
 });
 export type ReportSummary = z.infer<typeof ReportSummary>;
 
@@ -195,18 +303,35 @@ export const ReportsOverview = z.object({
   sites: z.array(ReportSiteRow).max(200),
   recent: z.array(SiteReportView).max(50),
   previousMonth: z.object({ start: iso, end: iso, label: z.string() }),
+  /** Month-to-date window. Manual reports use this so today's checks and findings show. */
+  currentMonth: z.object({ start: iso, end: iso, label: z.string() }),
 });
 export type ReportsOverview = z.infer<typeof ReportsOverview>;
 
-export const GenerateReportRequest = z.object({
-  siteId: id,
-  /** Period start (1st of month UTC). Defaults to previous month. */
-  periodStart: z.iso.datetime().optional(),
-});
+export const GenerateReportRequest = z
+  .object({
+    siteId: id,
+    /**
+     * Inclusive range as UTC instants. When both are set, the report covers [periodStart, periodEnd).
+     * When only periodStart is set, that instant's calendar month is used.
+     * When neither is set, the previous UTC month is used (the monthly schedule).
+     */
+    periodStart: z.iso.datetime().optional(),
+    periodEnd: z.iso.datetime().optional(),
+  })
+  .refine((v) => !v.periodEnd || v.periodStart, { message: "period_end_without_start" });
 export type GenerateReportRequest = z.infer<typeof GenerateReportRequest>;
 
-export const EmailReportRequest = z.object({
-  /** Extra addresses; Admins are always included when SMTP is on. */
-  to: z.array(z.string().trim().email().max(200)).max(10).default([]),
-});
+const MailAddress = z.string().trim().toLowerCase().email().max(200);
+
+export const EmailReportRequest = z
+  .object({
+    /** Who the report is sent to: only these addresses, never the Admins unless typed here. */
+    to: z.array(MailAddress).min(1).max(10),
+    cc: z.array(MailAddress).max(10).default([]),
+    bcc: z.array(MailAddress).max(10).default([]),
+  })
+  .refine((v) => v.to.length + v.cc.length + v.bcc.length <= 20, {
+    message: "too_many_recipients",
+  });
 export type EmailReportRequest = z.infer<typeof EmailReportRequest>;

@@ -1,16 +1,28 @@
-import { isClientViewer, VisualCheckView } from "@ulixops/shared";
+import { isClientViewer, VISUAL_RUNNING_STATUSES, VisualCheckView, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { BackLink } from "@/components/back-link";
 import { NoAccess } from "@/components/no-access";
-import { Card } from "@/components/ui/card";
+import { buttonVariants } from "@/components/ui/button";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { formatUtc } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { AutoRefresh } from "../auto-refresh";
+import { VisualRunningPanel } from "../running-panel";
+import { VisualResults } from "./results";
 
 export const metadata: Metadata = { title: "Visual check · UlixOps" };
+
+const STATUS: Record<string, { label: string; tone: string }> = {
+  CLEAN: { label: "CLEAN", tone: "text-success" },
+  CHANGED: { label: "CHANGED", tone: "text-warning" },
+  BROKEN: { label: "BROKEN", tone: "text-destructive" },
+  FAILED: { label: "FAILED", tone: "text-destructive" },
+  SKIPPED: { label: "SKIPPED", tone: "text-muted-foreground" },
+};
 
 export default async function VisualCheckDetailPage({
   params,
@@ -30,79 +42,64 @@ export default async function VisualCheckDetailPage({
     return <Notice tone="error">This visual check couldn&apos;t be loaded.</Notice>;
   }
   const check = res.data;
+  const running = VISUAL_RUNNING_STATUSES.includes(check.status);
+  const status = STATUS[check.status] ?? { label: check.status, tone: "text-muted-foreground" };
+  const first = check.pages.length > 0 && check.pages.every((p) => p.verdict === "new");
 
   return (
-    <div className="grid gap-4">
+    <div className="grid min-w-0 grid-cols-1 gap-4">
+      <AutoRefresh active={running} />
       <div>
-        <p className="text-xs text-muted-foreground">
-          <Link href="/monitoring/visual" className="hover:underline">
-            Visual checks
-          </Link>
-          {" · "}
-          <Link href={`/sites/${check.siteId}/visual`} className="hover:underline">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <BackLink href="/monitoring/visual">Visual checks</BackLink>
+          <Link
+            href={`/sites/${check.siteId}/visual`}
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
             {check.siteName}
           </Link>
-        </p>
-        <h1 className="text-xl font-semibold tracking-tight">
+        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">
           {check.siteName}{" "}
           <span className="text-base font-normal text-muted-foreground">
             ({check.environment === "STAGING" ? "staging" : "live"})
           </span>
         </h1>
         <p className="text-sm text-muted-foreground">
-          {check.trigger.replace("_", " ")} · {check.status} · {formatUtc(check.startedAt)}
-          {check.summary ? ` · ${check.summary}` : ""}
+          {check.trigger.replace("_", " ")} ·{" "}
+          <span className={cn("font-medium", status.tone)}>
+            {running ? "RUNNING" : status.label}
+          </span>{" "}
+          · {formatUtc(check.startedAt)}
+        </p>
+        {check.summary ? <p className="mt-1 text-sm">{check.summary}</p> : null}
+        <p className="mt-1 text-xs text-muted-foreground">
+          {check.comparesWith === "baseline"
+            ? first
+              ? "First check of this site: these screenshots are now its baseline. Later checks are compared with them."
+              : `Compared with the site's saved baseline${check.baselineSince ? ` (first saved ${formatUtc(check.baselineSince)})` : ""}. Accept a change to make the new look the baseline.`
+            : "Compared with the screenshots taken just before the deploy or update."}{" "}
+          Desktop and mobile, flagged above {check.maxDiffPercent}% of pixels changed.
         </p>
       </div>
 
+      {running ? (
+        <VisualRunningPanel
+          startedAt={check.startedAt}
+          status={check.status}
+          pagesSoFar={check.pages.length}
+        />
+      ) : null}
+      {check.status === "FAILED" ? (
+        <Notice tone="error">The check could not finish: {check.summary || "unknown error"}</Notice>
+      ) : null}
+
       {check.pages.length === 0 ? (
-        <Notice>No page screenshots were stored for this check.</Notice>
+        running ? null : (
+          <Notice>No page screenshots were stored for this check.</Notice>
+        )
       ) : (
-        check.pages.map((page) => (
-          <Card key={page.id} className="grid gap-3 p-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <div>
-                <h2 className="font-medium">{page.path}</h2>
-                <p className="text-xs text-muted-foreground">{page.url}</p>
-              </div>
-              <p
-                className={cn(
-                  "text-sm font-medium",
-                  page.changed ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground",
-                )}
-              >
-                {page.diffPercent != null ? `${page.diffPercent}% changed` : page.detail}
-              </p>
-            </div>
-            <div className="grid gap-3 md:grid-cols-3">
-              {(
-                [
-                  ["before", page.hasBefore],
-                  ["after", page.hasAfter],
-                  ["diff", page.hasDiff],
-                ] as const
-              ).map(([kind, has]) => (
-                <figure key={kind} className="grid gap-1">
-                  <figcaption className="text-xs font-medium capitalize text-muted-foreground">
-                    {kind}
-                  </figcaption>
-                  {has ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={`/api/visual-checks/${check.id}/pages/${page.slug}/${kind}`}
-                      alt={`${page.path} ${kind}`}
-                      className="w-full rounded-md border bg-muted object-contain"
-                    />
-                  ) : (
-                    <div className="flex aspect-video items-center justify-center rounded-md border bg-muted/40 text-xs text-muted-foreground">
-                      Not captured
-                    </div>
-                  )}
-                </figure>
-              ))}
-            </div>
-          </Card>
-        ))
+        <VisualResults check={check} canAccept={canUser(user, "sites.refresh")} />
       )}
     </div>
   );

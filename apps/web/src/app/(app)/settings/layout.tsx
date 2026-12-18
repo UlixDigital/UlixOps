@@ -1,12 +1,12 @@
-import { can } from "@ulixops/shared";
+import { canUser } from "@ulixops/shared";
 import type { ReactNode } from "react";
 import { NavLink } from "@/components/nav-link";
 import { NoAccess } from "@/components/no-access";
 import { requireSession } from "@/lib/auth";
 
 export default async function SettingsLayout({ children }: Readonly<{ children: ReactNode }>) {
-  const { user } = await requireSession();
-  if (!can(user.role, "settings.manage")) return <NoAccess role={user.role} what="settings" />;
+  const { user, org } = await requireSession();
+  if (!canUser(user, "settings.manage")) return <NoAccess role={user.role} what="settings" />;
   return (
     <div className="grid gap-6">
       <div className="grid gap-3">
@@ -15,16 +15,20 @@ export default async function SettingsLayout({ children }: Readonly<{ children: 
           <NavLink href="/settings" exact>
             General
           </NavLink>
-          {can(user.role, "users.manage") && (
+          {canUser(user, "users.manage") && (
             <NavLink href="/settings/users">Users &amp; roles</NavLink>
           )}
-          {can(user.role, "secrets.manage") && (
+          {canUser(user, "secrets.manage") && (
             <NavLink href="/settings/credentials">Credentials</NavLink>
           )}
-          {can(user.role, "secrets.manage") && (
+          {(org.isPlatform ? canUser(user, "secrets.manage") : true) && (
             <NavLink href="/settings/google-drive">Google Drive</NavLink>
           )}
-          <NavLink href="/settings/ip-allowlist">IP allowlist</NavLink>
+          {org.isPlatform && <NavLink href="/settings/server-health">Server health</NavLink>}
+          {org.isPlatform && <NavLink href="/settings/ip-allowlist">IP allowlist</NavLink>}
+          {!org.isPlatform && canUser(user, "billing.manage") && (
+            <NavLink href="/settings/billing">Billing</NavLink>
+          )}
         </nav>
       </div>
       {children}

@@ -1,6 +1,6 @@
 // Site "Uptime & SSL" tab, uptime part (P3-2, A149): status, response time, uptime windows,
 // the last 24 hours by hour, Check now, pause / resume and this site's incidents.
-import type { SiteUptimeView } from "@ulixops/shared";
+import { uptimeEveryLabel, type SiteUptimeView } from "@ulixops/shared";
 import Link from "next/link";
 import { checkSiteUptimeAction, setUptimeEnabledAction } from "@/app/(app)/monitoring/actions";
 import { IncidentsTable } from "@/app/(app)/monitoring/uptime/incidents-table";
@@ -35,7 +35,7 @@ export function UptimeCard({
         <div className="grid gap-1.5">
           <CardTitle className="text-base">Uptime</CardTitle>
           <CardDescription>
-            The production homepage, loaded every {data?.intervalMinutes ?? 5} minutes. Two failed
+            The production homepage, loaded {uptimeEveryLabel(data?.intervalMinutes)}. Two failed
             checks in a row send a &ldquo;down&rdquo; alert, and another goes out when it&apos;s
             back.{" "}
             <Link href="/monitoring/uptime" className="text-link hover:underline">
@@ -104,9 +104,7 @@ export function UptimeCard({
                   </span>
                 </>
               ) : (
-                <span className="text-muted-foreground">
-                  The first check runs within {data.intervalMinutes} minutes.
-                </span>
+                <span className="text-muted-foreground">The first check runs within a minute.</span>
               )}
             </div>
             {m.error && m.state !== "paused" && (

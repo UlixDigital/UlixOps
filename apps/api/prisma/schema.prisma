@@ -12,6 +12,7 @@ datasource db {
 
 enum Role {
   SUPER_ADMIN // A134: self-approves risky actions; granted only with `cli grant-super-admin`
+  OWNER // A199: a company's owner, created at registration; self-approves within the company
   ADMIN
   DEVELOPER
   VIEWER
@@ -47,28 +48,90 @@ enum ChallengeKind {
   ENROLL // password accepted, 2FA must be set up before a session exists
 }
 
+enum OrgStatus {
+  INCOMPLETE // registered, waiting for the first payment (A199)
+  ACTIVE
+  PAST_DUE // payment failed; works during the grace period
+  SUSPENDED // stopped by Ulix (platform owner)
+  CANCELED
+}
+
+enum OrgPlan {
+  PLATFORM // Ulix Digital itself: no limit, no billing
+  SITE_1
+  SITE_10
+  SITE_25
+  CUSTOM // above 25 sites, limit set by Ulix
+}
+
+/// A company workspace (A199). Every user, site and workspace record belongs to exactly one.
+/// Rows of one organization are never visible to another, including the platform org.
+model Organization {
+  id                   String               @id @default(cuid())
+  name                 String
+  slug                 String               @unique
+  /// Ulix Digital, the system owner. Exactly one row.
+  isPlatform           Boolean              @default(false)
+  status               OrgStatus            @default(INCOMPLETE)
+  plan                 OrgPlan?
+  /// Most active (non-archived) sites allowed; null means no limit (platform org only).
+  siteLimit            Int?
+  /// Stripe ids only (A204); no card or payment data is ever stored.
+  stripeCustomerId     String?              @unique
+  stripeSubscriptionId String?              @unique
+  /// Status from Stripe; `status` is the same unless Ulix suspended the company.
+  billingStatus        OrgStatus?
+  currentPeriodEnd     DateTime?
+  /// When the company became PAST_DUE; read-only 7 days later (grace period).
+  pastDueSince         DateTime?
+  /// When Stripe created the newest event applied to this company: older, late events are ignored (A230).
+  billingEventAt       DateTime?
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @default(now()) @updatedAt
+  users                User[]
+  sites                Site[]
+  plugins              Plugin[]
+  alerts               Alert[]
+  deployments          Deployment[]
+  approvals            ApprovalRequest[]
+  domainRegistrations  DomainRegistration[]
+}
+
 model User {
-  id               String              @id @default(cuid())
-  email            String              @unique
-  name             String?
-  role             Role                @default(VIEWER)
+  id                 String              @id @default(cuid())
+  orgId              String
+  org                Organization        @relation(fields: [orgId], references: [id])
+  email              String              @unique
+  name               String?
+  role               Role                @default(VIEWER)
   /**
    * Exactly one site tag for CLIENT_VIEWER (A178). Null for every other role.
    */
-  viewTag          String?
-  passwordHash     String? // argon2id; null until the setup link is used
-  twoFactorEnabled Boolean             @default(false)
-  totpSecretEnc    String? // AES-256-GCM (TOTP_ENCRYPTION_KEY), never returned by the API
-  totpLastStep     Int? // last accepted TOTP time step, blocks code replay
-  active           Boolean             @default(true)
-  lastLoginAt      DateTime?
-  createdAt        DateTime            @default(now())
-  sessions         Session[]
-  challenges       AuthChallenge[]
-  setupTokens      SetupToken[]
-  devices          KnownDevice[]
-  passkeys         Passkey[]
-  webauthn         WebAuthnChallenge[]
+  viewTag            String?
+  /**
+   * Permissions an owner switched off for this person; only ever subtracts from the role.
+   */
+  blockedPermissions String[]            @default([])
+  /// Profile picture (PNG/JPEG/WebP, at most 256 KiB), kept here so the hub needs no file store.
+  avatar             Bytes?
+  avatarType         String?
+  /// 0 = none; goes up on every change so browsers refetch.
+  avatarVersion      Int                 @default(0)
+  passwordHash       String? // argon2id; null until the setup link is used
+  twoFactorEnabled   Boolean             @default(false)
+  totpSecretEnc      String? // AES-256-GCM (TOTP_ENCRYPTION_KEY), never returned by the API
+  totpLastStep       Int? // last accepted TOTP time step, blocks code replay
+  active             Boolean             @default(true)
+  lastLoginAt        DateTime?
+  createdAt          DateTime            @default(now())
+  sessions           Session[]
+  challenges         AuthChallenge[]
+  setupTokens        SetupToken[]
+  devices            KnownDevice[]
+  passkeys           Passkey[]
+  webauthn           WebAuthnChallenge[]
+
+  @@index([orgId])
 }
 
 // Tokens below are stored only as HMAC-SHA256(token, SESSION_SECRET).
@@ -174,36 +237,49 @@ enum AlertStatus {
 // One problem (or info event) behind one or more notifications, with its follow-up (A158).
 // Repeats of an unclosed problem (same kind, sites and scope) attach to the same Alert.
 model Alert {
-  id             String         @id @default(cuid())
-  kind           String
-  title          String
-  body           String
-  severity       String
-  siteIds        String[] // sorted
+  id                 String         @id @default(cuid())
+  orgId              String
+  org                Organization   @relation(fields: [orgId], references: [id])
+  kind               String
+  title              String
+  body               String
+  severity           String
+  siteIds            String[] // sorted
   /**
    * Narrows the match inside a site, e.g. the environment id or approval id.
    */
-  scope          String?
-  actionable     Boolean
-  status         AlertStatus
-  occurrences    Int            @default(1)
-  firstRaisedAt  DateTime
-  lastRaisedAt   DateTime
-  firstSeenAt    DateTime?
-  acknowledgedAt DateTime?
-  ownerId        String?
-  resolvedAt     DateTime?
-  resolvedById   String?
-  resolution     String? // AlertResolution
-  fixAction      String? // FixAction
-  resolutionNote String?
-  verifiedAt     DateTime?
-  verifiedById   String? // null with verifiedAt set = confirmed by a check
-  closedAt       DateTime?
-  reopenCount    Int            @default(0)
-  notifications  Notification[]
-  events         AlertEvent[]
+  scope              String?
+  actionable         Boolean
+  /// The Jira task opened for this alert (A216); null = none yet.
+  jiraKey            String?
+  /// What the hub last read from that Jira task (A231).
+  jiraStatus         String?
+  jiraStatusCategory String? // new | indeterminate | done | unknown
+  jiraAssignee       String?
+  jiraUpdatedAt      DateTime?
+  jiraSyncedAt       DateTime?
+  /// "no_match" | "failed": why the task is unassigned although someone took the alert.
+  jiraAssignNote     String?
+  status             AlertStatus
+  occurrences        Int            @default(1)
+  firstRaisedAt      DateTime
+  lastRaisedAt       DateTime
+  firstSeenAt        DateTime?
+  acknowledgedAt     DateTime?
+  ownerId            String?
+  resolvedAt         DateTime?
+  resolvedById       String?
+  resolution         String? // AlertResolution
+  fixAction          String? // FixAction
+  resolutionNote     String?
+  verifiedAt         DateTime?
+  verifiedById       String? // null with verifiedAt set = confirmed by a check
+  closedAt           DateTime?
+  reopenCount        Int            @default(0)
+  notifications      Notification[]
+  events             AlertEvent[]
 
+  @@index([orgId, status])
   @@index([kind, status])
   @@index([status, lastRaisedAt])
   @@index([firstRaisedAt])
@@ -233,9 +309,13 @@ model AlertEvent {
 
 model Site {
   id             String              @id @default(cuid())
+  orgId          String
+  org            Organization        @relation(fields: [orgId], references: [id])
   name           String
-  url            String              @unique // production URL
+  url            String // production URL, unique within the organization
   host           Host
+  /// WORDPRESS runs WP-CLI. CUSTOM only needs SSH (A193).
+  platform       SitePlatform        @default(WORDPRESS)
   tags           String[]
   archived       Boolean             @default(false)
   createdAt      DateTime            @default(now())
@@ -246,6 +326,10 @@ model Site {
   autoUpdate     AutoUpdateSchedule?
   autoUpdateRuns AutoUpdateRun[]
   siteReports    SiteReport[]
+
+  @@unique([orgId, url])
+  @@unique([id, orgId])
+  @@index([orgId, archived])
 }
 
 enum EnvKind {
@@ -253,67 +337,81 @@ enum EnvKind {
   STAGING
 }
 
+enum SitePlatform {
+  WORDPRESS
+  CUSTOM
+}
+
 // How to reach one WordPress install of a site (agent decision A47). No secrets: the SSH key
 // lives in the vault and is referenced by name.
 model SiteEnvironment {
-  id                String                 @id @default(cuid())
-  siteId            String
-  site              Site                   @relation(fields: [siteId], references: [id], onDelete: Cascade)
-  kind              EnvKind
-  url               String
-  connection        Conn                   @default(SSH)
-  sshHost           String
-  sshPort           Int                    @default(22)
-  sshUser           String
-  wpPath            String
-  credentialRef     String // vault secret name, never the secret
-  hostKey           String? // pinned SSH host key fingerprint, set by the first successful test
-  /// Dedicated SFTP for the Files tab (A180/A182). When set, file manager uses this instead of SSH.
+  id                     String                 @id @default(cuid())
+  siteId                 String
+  /// The site's company (A199), copied so a runner job can be scoped from the environment
+  /// alone. The composite relation makes the database keep it equal to the site's orgId.
+  orgId                  String
+  site                   Site                   @relation(fields: [siteId, orgId], references: [id, orgId], onDelete: Cascade, onUpdate: Cascade)
+  kind                   EnvKind
+  url                    String
+  connection             Conn                   @default(SSH)
+  sshHost                String
+  sshPort                Int                    @default(22)
+  sshUser                String
+  wpPath                 String
+  credentialRef          String // vault secret name, never the secret
+  /// PHP CLI for WP-CLI when default php lacks mysqli (A186), e.g. /usr/bin/php8.2
+  wpCliPhp               String?
+  hostKey                String? // pinned SSH host key fingerprint, set by the first successful test
+  /// Standalone Files connection (A180/A182/A185). Required for the Files tab; never uses site SSH.
   filesSftpHost          String?
   filesSftpPort          Int?
   filesSftpUser          String?
   filesSftpPath          String?
-  /// Vault ref: SSH key name (authKind=key) or FILES_SFTP_* password secret (authKind=password).
+  /// "sftp" | "ftp" | "ftps" (A185). Null when Files connection unset.
+  filesSftpProtocol      String?
+  /// Vault ref: SSH key name (logon=key) or FILES_SFTP_* password secret (logon=normal).
   filesSftpCredentialRef String?
-  /// "key" (default) or "password" — password value lives only in the vault (A182).
+  /// Logon: "normal" | "key" | "anonymous" (legacy "password" migrated to "normal", A185).
   filesSftpAuthKind      String?
   filesSftpHostKey       String?
-  lastTestAt        DateTime?
-  lastTestOk        Boolean?
-  lastTestError     String?
-  wpVersion         String?
-  phpVersion        String?
-  wpCliVersion      String?
+  lastTestAt             DateTime?
+  lastTestOk             Boolean?
+  lastTestError          String?
+  wpVersion              String?
+  phpVersion             String?
+  wpCliVersion           String?
   // Last health check (Build Order step 9, spec §6.6).
-  lastHealthAt      DateTime?
-  lastHealthOk      Boolean?
-  lastHealthSummary String?
-  createdAt         DateTime               @default(now())
-  updatedAt         DateTime               @default(now()) @updatedAt
-  inventory         SiteInventory?
-  jobs              SiteJob[]
-  lock              SiteEnvironmentLock?
-  backups           Backup[]
-  deployTargets     DeploymentTarget[]
-  vulnFindings      VulnerabilityFinding[]
-  malwareScans      MalwareScan[]
+  lastHealthAt           DateTime?
+  lastHealthOk           Boolean?
+  lastHealthSummary      String?
+  createdAt              DateTime               @default(now())
+  updatedAt              DateTime               @default(now()) @updatedAt
+  inventory              SiteInventory?
+  jobs                   SiteJob[]
+  lock                   SiteEnvironmentLock?
+  backups                Backup[]
+  deployTargets          DeploymentTarget[]
+  vulnFindings           VulnerabilityFinding[]
+  malwareScans           MalwareScan[]
   /// Include in scheduled malware scans (A143); manual scans always allowed.
-  malwareAutoScan   Boolean                @default(true)
-  malwareIgnores    MalwareIgnore[]
-  integrityChecks   IntegrityCheck[]
-  integrityIgnores  IntegrityIgnore[]
+  malwareAutoScan        Boolean                @default(true)
+  malwareIgnores         MalwareIgnore[]
+  integrityChecks        IntegrityCheck[]
+  integrityIgnores       IntegrityIgnore[]
   /// Include in the weekly Google Drive backup (A145).
-  backupAutoEnabled Boolean                @default(true)
-  fullBackups       FullBackup[]
-  fullRestores      FullRestore[]
-  phpErrorLog       PhpErrorLog?
-  sslCertificate    SslCertificate?
+  backupAutoEnabled      Boolean                @default(true)
+  fullBackups            FullBackup[]
+  fullRestores           FullRestore[]
+  phpErrorLog            PhpErrorLog?
+  sslCertificate         SslCertificate?
   /// Include in uptime monitoring (A149); production only.
-  uptimeEnabled     Boolean                @default(true)
-  uptimeMonitor     UptimeMonitor?
-  uptimeChecks      UptimeCheck[]
-  uptimeIncidents   UptimeIncident[]
-  visualChecks      VisualCheck[]
+  uptimeEnabled          Boolean                @default(true)
+  uptimeMonitor          UptimeMonitor?
+  uptimeChecks           UptimeCheck[]
+  uptimeIncidents        UptimeIncident[]
+  visualChecks           VisualCheck[]
+  visualConfig           VisualSiteConfig?
+  visualBaselines        VisualBaseline[]
 
   @@unique([siteId, kind])
 }
@@ -382,10 +480,14 @@ model SiteJob {
 // how WP-CLI names it in each site's inventory, so installed versions are tracked by slug.
 model Plugin {
   id        String          @id @default(cuid())
-  slug      String          @unique
+  orgId     String
+  org       Organization    @relation(fields: [orgId], references: [id])
+  slug      String // unique within the organization
   name      String // from the latest upload's "Plugin Name:" header
   createdAt DateTime        @default(now())
   versions  PluginVersion[]
+
+  @@unique([orgId, slug])
 }
 
 model PluginVersion {
@@ -429,6 +531,8 @@ model PluginUpload {
 // Custom-plugin rollout (Build Order step 10, spec §6.4). Status is DeploymentStatus in shared.
 model Deployment {
   id              String             @id @default(cuid())
+  orgId           String
+  org             Organization       @relation(fields: [orgId], references: [id])
   pluginVersionId String
   pluginVersion   PluginVersion      @relation(fields: [pluginVersionId], references: [id])
   requestedById   String
@@ -443,6 +547,7 @@ model Deployment {
   finishedAt      DateTime?
   targets         DeploymentTarget[]
 
+  @@index([orgId, createdAt])
   @@index([createdAt])
   @@index([status])
 }
@@ -454,7 +559,8 @@ model DeploymentTarget {
   siteId        String
   site          Site            @relation(fields: [siteId], references: [id])
   environmentId String
-  environment   SiteEnvironment @relation(fields: [environmentId], references: [id])
+  /// Cascade so removing a staging env (Edit → uncheck staging) is not blocked by deploy history (A188).
+  environment   SiteEnvironment @relation(fields: [environmentId], references: [id], onDelete: Cascade)
   kind          EnvKind
   status        TargetStatus    @default(QUEUED)
   log           String          @default("")
@@ -479,7 +585,7 @@ model Backup {
   pluginName    String?
   pluginVersion String?
   includesDb    Boolean         @default(false)
-  location      String // e.g. quick/<id>.bin — never a user-supplied path
+  location      String // drive:<Google Drive file id> (A211); old rows had quick/<id>.bin on the hub disk
   sha256        String?
   sizeBytes     Int?
   encrypted     Boolean         @default(true)
@@ -495,21 +601,27 @@ model Backup {
 }
 
 model ApprovalRequest {
-  id            String    @id @default(cuid())
+  id            String       @id @default(cuid())
+  orgId         String
+  org           Organization @relation(fields: [orgId], references: [id])
   action        String
   payload       Json
   requestedById String
   decidedById   String?
-  status        String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  status        String       @default("PENDING") // PENDING | APPROVED | REJECTED
   comment       String?
-  createdAt     DateTime  @default(now())
+  createdAt     DateTime     @default(now())
   decidedAt     DateTime?
 
   @@index([status, createdAt])
+  @@index([orgId, status, createdAt])
 }
 
 model AuditLog {
   id        String   @id @default(cuid())
+  /// Organization the action happened in (A199). Null on rows written before Phase 5
+  /// (all Ulix Digital) and on sign-in attempts that never matched a user.
+  orgId     String?
   userId    String?
   action    String
   siteIds   String[]
@@ -518,6 +630,10 @@ model AuditLog {
   meta      Json?
   createdAt DateTime @default(now())
   // append-only: DB role has INSERT/SELECT only on this table
+
+  @@index([orgId, createdAt])
+  @@index([userId, createdAt])
+  @@index([action])
 }
 
 // Hub settings edited by Admins (e.g. the IP allowlist). Values never hold secrets.
@@ -526,6 +642,18 @@ model Setting {
   value       Json
   updatedAt   DateTime @default(now()) @updatedAt
   updatedById String?
+}
+
+// A company's own settings (A199): same keys and JSON shapes as Setting, which keeps holding
+// Ulix Digital's (the platform org's) values. Values never hold secrets.
+model OrgSetting {
+  orgId       String
+  key         String
+  value       Json
+  updatedAt   DateTime @default(now()) @updatedAt
+  updatedById String?
+
+  @@id([orgId, key])
 }
 
 // WebAuthn passkeys, a second factor alongside TOTP (agent decision A45).
@@ -791,8 +919,12 @@ model SslCertificate {
 
 // Domain registration expiry from the registry's RDAP service (A148). manualExpiresAt is an
 // Admin-entered date for registries that publish none.
+/// One row per company and registered domain (A230): two companies on the same domain no longer
+/// share a manual expiry date or alert state.
 model DomainRegistration {
-  domain           String    @id
+  orgId            String
+  org              Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  domain           String
   status           String // found | unsupported | not_found | error
   checkedAt        DateTime?
   expiresAt        DateTime?
@@ -802,6 +934,8 @@ model DomainRegistration {
   manualSetById    String?
   alertedDays      Int?
   alertedExpiresAt DateTime?
+
+  @@id([orgId, domain])
 }
 
 // Uptime monitoring (Phase 3 step 2, A149). UptimeMonitor holds the latest result and the
@@ -998,50 +1132,92 @@ enum VisualCheckStatus {
   CAPTURING_AFTER
   CLEAN
   CHANGED
+  BROKEN
   FAILED
   SKIPPED
 }
 
 model VisualCheck {
-  id                  String             @id @default(cuid())
-  environmentId       String
-  environment         SiteEnvironment    @relation(fields: [environmentId], references: [id], onDelete: Cascade)
-  trigger             VisualCheckTrigger
-  status              VisualCheckStatus  @default(PENDING)
-  summary             String             @default("")
-  maxDiffPercent      Float
-  pixelThreshold      Float
-  viewportWidth       Int
-  viewportHeight      Int
-  deploymentId        String?
-  deploymentTargetId  String?
-  requestedById       String?
-  startedAt           DateTime           @default(now())
-  finishedAt          DateTime?
-  pages               VisualPage[]
+  id                 String             @id @default(cuid())
+  environmentId      String
+  environment        SiteEnvironment    @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  trigger            VisualCheckTrigger
+  status             VisualCheckStatus  @default(PENDING)
+  summary            String             @default("")
+  maxDiffPercent     Float
+  pixelThreshold     Float
+  viewportWidth      Int
+  viewportHeight     Int
+  deploymentId       String?
+  deploymentTargetId String?
+  requestedById      String?
+  startedAt          DateTime           @default(now())
+  finishedAt         DateTime?
+  pages              VisualPage[]
 
   @@index([environmentId, startedAt])
   @@index([status, startedAt])
 }
 
 model VisualPage {
-  id           String      @id @default(cuid())
-  checkId      String
-  check        VisualCheck @relation(fields: [checkId], references: [id], onDelete: Cascade)
-  path         String
-  slug         String
-  role         String
-  url          String
-  ok           Boolean     @default(false)
-  httpStatus   Int?
-  detail       String      @default("")
-  diffPercent  Float?
-  changed      Boolean     @default(false)
-  hasBefore    Boolean     @default(false)
-  hasAfter     Boolean     @default(false)
-  hasDiff      Boolean     @default(false)
+  id                String      @id @default(cuid())
+  checkId           String
+  check             VisualCheck @relation(fields: [checkId], references: [id], onDelete: Cascade)
+  path              String
+  slug              String
+  role              String
+  url               String
+  ok                Boolean     @default(false)
+  httpStatus        Int?
+  detail            String      @default("")
+  diffPercent       Float?
+  changed           Boolean     @default(false)
+  hasBefore         Boolean     @default(false)
+  hasAfter          Boolean     @default(false)
+  hasDiff           Boolean     @default(false)
+  /// ok | new | changed | broken (A220). `ok`/`changed` above stay in step for older rows.
+  verdict           String      @default("ok")
+  problems          Json        @default("[]")
+  loadMs            Int?
+  diffPercentMobile Float?
+  hasBeforeMobile   Boolean     @default(false)
+  hasAfterMobile    Boolean     @default(false)
+  hasDiffMobile     Boolean     @default(false)
+  acceptedAt        DateTime?
+  acceptedById      String?
 
   @@index([checkId])
+  @@index([slug])
+}
+
+/// Which pages of an environment have a baseline picture on the visual store, and when it was
+/// made or last accepted (A220). The PNGs live in /data/visual/_baseline/<environmentId>/.
+model VisualBaseline {
+  id            String          @id @default(cuid())
+  environmentId String
+  environment   SiteEnvironment @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  slug          String
+  path          String
+  createdAt     DateTime        @default(now())
+  acceptedAt    DateTime?
+  acceptedById  String?
+  checkId       String?
+
+  @@unique([environmentId, slug])
+}
+
+/// Per-environment page selection for visual checks (A220). Null = company default.
+model VisualSiteConfig {
+  environmentId String          @id
+  environment   SiteEnvironment @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  discover      Boolean?
+  maxPages      Int?
+  include       String[]
+  exclude       String[]
+  /// CSS selectors of volatile content to leave out of the comparison (A233).
+  ignore        String[]        @default([])
+  updatedAt     DateTime        @updatedAt
+  updatedById   String?
 }
 
 // Monthly site report (Phase 4 P4-4, A164 → A165). One row per site per UTC month; summary
@@ -1065,7 +1241,14 @@ model SiteReport {
   emailedAt     DateTime?
   emailedTo     String[]         @default([])
 
-  @@unique([siteId, periodStart])
+  @@unique([siteId, periodStart, periodEnd])
   @@index([generatedAt])
   @@index([siteId])
+}
+
+/// Stripe webhook events already applied (A204): a repeated delivery is ignored.
+model StripeEvent {
+  id         String   @id
+  type       String
+  receivedAt DateTime @default(now())
 }

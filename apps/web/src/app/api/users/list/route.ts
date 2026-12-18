@@ -1,5 +1,5 @@
 // Fresh users list for Settings → Users (A125). Avoids soft-nav/CDN stale RSC payloads.
-import { can, UserList } from "@ulixops/shared";
+import { UserList, canUser } from "@ulixops/shared";
 import { NextResponse } from "next/server";
 import { apiGet } from "@/lib/api";
 import { apiAuth, readSession } from "@/lib/auth";
@@ -12,7 +12,7 @@ export async function GET() {
   if (session.status !== "valid") {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  if (!can(session.session.user.role, "users.manage")) {
+  if (!canUser(session.session.user, "users.manage")) {
     return NextResponse.json({ error: "forbidden" }, { status: 403 });
   }
   const res = await apiGet("/users", UserList, await apiAuth(), { timeoutMs: 15_000 });

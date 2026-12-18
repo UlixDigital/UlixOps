@@ -1,5 +1,5 @@
 // Plugins → Scheduled updates (Phase 4 step 2, A162): every site's weekly update window.
-import { AutoUpdateOverview, can } from "@ulixops/shared";
+import { AutoUpdateOverview, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { NoAccess } from "@/components/no-access";
@@ -13,7 +13,7 @@ export const metadata: Metadata = { title: "Scheduled updates · UlixOps" };
 
 export default async function ScheduledUpdatesPage() {
   const { user } = await requireSession();
-  if (!can(user.role, "sites.view")) return <NoAccess role={user.role} what="scheduled updates" />;
+  if (!canUser(user, "sites.view")) return <NoAccess role={user.role} what="scheduled updates" />;
   const res = await apiGet("/auto-updates", AutoUpdateOverview, await apiAuth());
   const rows = res.ok ? res.data.rows : [];
   const on = rows.filter((r) => r.enabled).length;
@@ -73,7 +73,7 @@ export default async function ScheduledUpdatesPage() {
               {rows.length === 0 ? (
                 <p className="py-6 text-center text-sm text-muted-foreground">No sites yet.</p>
               ) : (
-                <AutoUpdateOverviewTable rows={rows} canManage={can(user.role, "sites.manage")} />
+                <AutoUpdateOverviewTable rows={rows} canManage={canUser(user, "sites.manage")} />
               )}
             </CardContent>
           </Card>

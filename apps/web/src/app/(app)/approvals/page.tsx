@@ -1,6 +1,6 @@
 // Spec screen 12: pending requests with details; approve or reject with a comment. The
 // requester sees their own requests but can't decide them.
-import { ApprovalList, type ApprovalView, can } from "@ulixops/shared";
+import { ApprovalList, type ApprovalView, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { NoAccess } from "@/components/no-access";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -35,7 +35,7 @@ function Who({ request }: { request: ApprovalView }) {
 
 export default async function ApprovalsPage() {
   const { user } = await requireSession();
-  if (!can(user.role, "approvals.decide")) return <NoAccess role={user.role} what="approvals" />;
+  if (!canUser(user, "approvals.decide")) return <NoAccess role={user.role} what="approvals" />;
   const res = await apiGet("/approvals", ApprovalList, await apiAuth());
   if (!res.ok)
     return <Notice tone="error">Approvals couldn&apos;t be loaded. Refresh the page.</Notice>;
@@ -92,9 +92,12 @@ export default async function ApprovalsPage() {
         {recent.length === 0 ? (
           <p className="text-sm text-muted-foreground">No decisions yet.</p>
         ) : (
-          <ul className="divide-y rounded-lg border">
+          <ul className="grid gap-4">
             {recent.map((request) => (
-              <li key={request.id} className="grid gap-1 px-4 py-3 text-sm">
+              <li
+                key={request.id}
+                className="grid gap-1 rounded-lg border bg-card px-4 py-3 text-sm"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="min-w-0 break-words">{request.summary}</span>
                   <span

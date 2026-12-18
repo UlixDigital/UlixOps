@@ -3,8 +3,7 @@ import { CornerDownLeft, Search } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { cn } from "@/lib/utils";
-import { OPEN_PALETTE_EVENT, THEME_EVENT, type Theme } from "@/lib/ui-prefs";
-import { applyTheme } from "./top-bar";
+import { OPEN_PALETTE_EVENT } from "@/lib/ui-prefs";
 
 export interface PaletteLink {
   href: string;
@@ -30,15 +29,6 @@ export function CommandPalette({
   const [, startTransition] = useTransition();
 
   const commands = useMemo<Command[]>(() => {
-    const theme = (value: Theme, label: string): Command => ({
-      id: `theme-${value}`,
-      label,
-      group: "Appearance",
-      run: () => {
-        applyTheme(value);
-        window.dispatchEvent(new CustomEvent(THEME_EVENT, { detail: value }));
-      },
-    });
     return [
       ...links.map((link) => ({
         id: link.href,
@@ -46,9 +36,6 @@ export function CommandPalette({
         group: link.group,
         run: () => router.push(link.href),
       })),
-      theme("light", "Use light theme"),
-      theme("dark", "Use dark theme"),
-      theme("system", "Use system theme"),
       {
         id: "sign-out",
         label: "Sign out",
@@ -84,6 +71,12 @@ export function CommandPalette({
     };
   }, []);
 
+  // Keep the highlighted option visible while arrowing through a long list.
+  useEffect(() => {
+    const id = matches[index]?.id;
+    if (id) document.getElementById(`palette-${id}`)?.scrollIntoView({ block: "nearest" });
+  }, [index, matches]);
+
   const choose = (command: Command | undefined) => {
     if (!command) return;
     dialog.current?.close();
@@ -94,6 +87,18 @@ export function CommandPalette({
     <dialog
       ref={dialog}
       aria-label="Command palette"
+      // A click anywhere outside the box (the backdrop) closes it. Checked by position, so it
+      // works however the browser reports the target of a backdrop click.
+      onClick={(event) => {
+        const box = dialog.current?.getBoundingClientRect();
+        if (!box) return;
+        const outside =
+          event.clientX < box.left ||
+          event.clientX > box.right ||
+          event.clientY < box.top ||
+          event.clientY > box.bottom;
+        if (outside) dialog.current?.close();
+      }}
       className="mx-auto mt-[12vh] w-[min(36rem,calc(100vw-2rem))] rounded-lg border bg-popover p-0 text-popover-foreground shadow-sm backdrop:bg-black/40"
     >
       <div className="flex items-center gap-2 border-b px-3">
@@ -119,9 +124,12 @@ export function CommandPalette({
           }}
           placeholder="Search pages and actions…"
           aria-label="Search pages and actions"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
           aria-controls="palette-results"
           aria-activedescendant={matches[index] ? `palette-${matches[index].id}` : undefined}
-          className="h-12 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+          className="h-12 flex-1 bg-transparent text-sm placeholder:text-muted-foreground focus-visible:outline-offset-0"
         />
       </div>
       <ul id="palette-results" role="listbox" className="max-h-80 overflow-y-auto p-1">

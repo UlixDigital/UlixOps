@@ -1,6 +1,6 @@
 // Security (Phase 2 step 2): known vulnerabilities in the core, plugin and theme versions our
 // sites run, from the Wordfence Intelligence feed (A132).
-import { can, MalwareScanList, VulnFindingList } from "@ulixops/shared";
+import { MalwareScanList, VulnFindingList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -64,7 +64,7 @@ export default async function SecurityPage({
             the Wordfence Intelligence feed.
           </p>
         </div>
-        {can(user.role, "vulns.sync") && res.ok && !res.data.feed.running && <SyncButton />}
+        {canUser(user, "vulns.sync") && res.ok && !res.data.feed.running && <SyncButton />}
       </div>
       <SecurityTabs active="/security" />
 

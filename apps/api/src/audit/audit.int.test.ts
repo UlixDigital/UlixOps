@@ -3,7 +3,13 @@ import { ROLE_PERMISSIONS } from "@ulixops/shared";
 import pg from "pg";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData, TEST_DATABASE_URL, userWithSession } from "../../test/db";
+import {
+  asAppRole,
+  resetData,
+  TEST_DATABASE_URL,
+  userWithSession,
+  PLATFORM_ORG_ID,
+} from "../../test/db";
 import { createApp } from "../app";
 import { LoginGuard, MemoryCounter } from "../auth/limits";
 import { AuthService } from "../auth/service";
@@ -85,7 +91,9 @@ describe.runIf(TEST_DATABASE_URL)("audit log and roles (Postgres)", () => {
     });
 
     it("keeps normal access to the other tables", async () => {
-      const user = await db.user.create({ data: { email: "x@example.test" } });
+      const user = await db.user.create({
+        data: { orgId: PLATFORM_ORG_ID, email: "x@example.test" },
+      });
       await db.user.update({ where: { id: user.id }, data: { name: "X" } });
       await db.user.delete({ where: { id: user.id } });
       expect(await db.user.count()).toBe(0);

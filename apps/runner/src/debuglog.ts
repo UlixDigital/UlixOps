@@ -22,6 +22,7 @@ import {
 } from "@ulixops/shared";
 import { redact } from "./redact";
 import type { SshSession } from "./ssh";
+import { wpArgvOpts } from "./wp-cli";
 
 const WP_TIMEOUT_MS = 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
@@ -40,11 +41,12 @@ const HTACCESS = `# UlixOps — deny web access to PHP error logs
 /** Each constant's value; null if a read failed for a reason other than "not defined". */
 export async function readDebugConstants(
   session: SshSession,
-  wpPath: string,
+  target: Pick<SshTarget, "wpPath" | "wpCliPhp">,
 ): Promise<DebugConstants | null> {
+  const wpOpts = await wpArgvOpts(session, target);
   const out: Partial<Record<DebugConstant, DebugConstants[DebugConstant]>> = {};
   for (const name of DEBUG_CONSTANTS) {
-    const r = await session.exec(toArgv({ op: "config.get", name }, { wpPath }), WP_TIMEOUT_MS);
+    const r = await session.exec(toArgv({ op: "config.get", name }, wpOpts), WP_TIMEOUT_MS);
     if (r.exitCode !== 0) {
       if (/not defined/i.test(`${r.stderr}${r.stdout}`)) {
         out[name] = null;
@@ -124,7 +126,7 @@ export async function switchDebugLog(
     method: "mu-plugin" as const,
   };
   const clean = (s: string) => redact(s, [secret], 900);
-  const previous = await readDebugConstants(session, wpPath);
+  const previous = await readDebugConstants(session, target);
   const pluginPath = ulixopsErrorLogPluginPath(wpPath);
   const logDir = ulixopsErrorLogDirPath(wpPath);
   const logFile = ulixopsErrorLogFilePath(wpPath);

@@ -7,6 +7,7 @@ import {
   EnvironmentInput,
   EnvKind,
   HostKind,
+  SitePlatform,
   InventoryRefreshResponse,
   HealthCheckResponse,
   BulkUpdateResponse,
@@ -44,6 +45,7 @@ const FIELD_LABELS: Record<string, string> = {
   sshPort: "SSH port",
   sshUser: "SSH user",
   wpPath: "WordPress path",
+  wpCliPhp: "WP-CLI PHP path",
   credentialRef: "SSH key",
 };
 
@@ -77,6 +79,7 @@ function otherEnvironment(
     sshUser: field(form, `${prefix}sshUser`),
     wpPath: field(form, `${prefix}wpPath`),
     credentialRef: credentialFor(form, prefix),
+    wpCliPhp: field(form, `${prefix}wpCliPhp`) || null,
   });
   if (parsed.success) return { ok: true, data: parsed.data };
   const names = [...new Set(parsed.error.issues.map((i) => FIELD_LABELS[String(i.path[0])]))];
@@ -114,6 +117,7 @@ function wpEngineEnvironment(
 function siteFields(form: FormData) {
   const name = field(form, "name");
   const host = HostKind.safeParse(field(form, "host"));
+  const platform = SitePlatform.safeParse(field(form, "platform") || "WORDPRESS");
   const rawTags = field(form, "tags")
     .split(",")
     .map((t) => t.trim())
@@ -121,6 +125,7 @@ function siteFields(form: FormData) {
   const tags = rawTags.map((t) => SiteTag.safeParse(t));
   if (!name) return { error: "Enter a name." } as const;
   if (!host.success) return { error: "Choose a host." } as const;
+  if (!platform.success) return { error: "Choose WordPress or Custom." } as const;
   if (tags.some((t) => !t.success) || tags.length > 10) {
     return {
       error: "Tags: up to 10, each starting with a letter or digit (letters, digits, - and _).",
@@ -164,6 +169,7 @@ function siteFields(form: FormData) {
     data: {
       name,
       host: host.data,
+      platform: platform.data,
       tags: [...new Set(tags.flatMap((t) => (t.success ? [t.data] : [])))],
       production,
       staging,
@@ -195,6 +201,7 @@ export async function updateSiteAction(_prev: ActionState, form: FormData): Prom
     fields.data,
     UpdateSiteResponse,
     await apiAuth(),
+    { timeoutMs: 30_000 },
   );
   if (!res.ok) return { error: errorMessage(res.error) };
   // A Super Admin's changes are self-approved and already applied (A134).

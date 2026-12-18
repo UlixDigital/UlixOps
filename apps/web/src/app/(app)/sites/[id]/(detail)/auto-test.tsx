@@ -42,7 +42,7 @@ export function AutoTestOnLoad({ siteId, kinds }: { siteId: string; kinds: EnvKi
 
   return (
     <div className="grid gap-2">
-      <BusyOverlay pending={!done} label={message} expectedMs={70_000} />
+      <BusyOverlay pending={!done} label={message} />
       <p className="text-sm text-muted-foreground" role="status">
         {message}
       </p>

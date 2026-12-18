@@ -22,7 +22,7 @@ function Bar({
   return (
     <svg width="100%" height={h} role="img" aria-label={children} className="block">
       <title>{children}</title>
-      <rect width="100%" height={h} rx={h / 2} className="fill-muted" />
+      <rect width="100%" height={h} rx={h / 2} className="fill-foreground/10" />
       {pct > 0 && <rect width={`${pct}%`} height={h} rx={h / 2} className={className} />}
     </svg>
   );

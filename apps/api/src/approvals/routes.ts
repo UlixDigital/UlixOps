@@ -14,6 +14,7 @@ import { audit } from "../audit";
 import type { Db } from "../db";
 import type { ApprovalRequest, Prisma } from "../generated/prisma/client";
 import { adminUserIds } from "../notifications/dispatch";
+import { platformOrgId } from "../orgs/platform";
 import type { SecurityNotifier } from "../notify";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
 import { APPROVAL_ACTIONS, type ApprovalAction, isApprovalAction } from "./actions";
@@ -105,8 +106,14 @@ export async function requestApproval(
   now: Date,
   notifier?: SecurityNotifier,
 ): Promise<{ ok: true; id: string } | { ok: false; error: "already_pending" }> {
+  // The request belongs to the requester's company (A199); one pending per org, action and env.
+  const { orgId } = await db.user.findUniqueOrThrow({
+    where: { id: input.requestedById },
+    select: { orgId: true },
+  });
   const pending = await db.approvalRequest.findFirst({
     where: {
+      orgId,
       action: input.action,
       status: "PENDING",
       AND: [
@@ -118,6 +125,7 @@ export async function requestApproval(
   if (pending) return { ok: false, error: "already_pending" };
   const created = await db.approvalRequest.create({
     data: {
+      orgId,
       action: input.action,
       payload: input.payload,
       requestedById: input.requestedById,
@@ -144,6 +152,7 @@ export async function requestApproval(
     summary: `${input.action} waiting for approval`,
     siteIds: input.payload.siteId ? [input.payload.siteId] : [],
     requestedById: input.requestedById,
+    orgId,
   });
   return { ok: true, id: created.id };
 }
@@ -157,10 +166,13 @@ export async function emitApprovalRequested(
     summary: string;
     siteIds: string[];
     requestedById: string;
+    /** The request's company; default: the requester's (A199). */
+    orgId?: string;
   },
 ): Promise<void> {
   if (!notifier?.notify) return;
-  const admins = (await adminUserIds(db)).filter((id) => id !== input.requestedById);
+  const orgId = input.orgId ?? (await orgOfUser(db, input.requestedById));
+  const admins = (await adminUserIds(db, orgId)).filter((id) => id !== input.requestedById);
   if (admins.length === 0) return;
   await notifier.notify({
     kind: "approval.requested",
@@ -171,7 +183,14 @@ export async function emitApprovalRequested(
     recipientUserIds: admins,
     meta: { requestId: input.requestId, action: input.action },
     scope: input.requestId,
+    orgId,
   });
+}
+
+/** The company a user belongs to; the platform org when the user is gone. */
+async function orgOfUser(db: Db, userId: string): Promise<string> {
+  const user = await db.user.findUnique({ where: { id: userId }, select: { orgId: true } });
+  return user?.orgId ?? platformOrgId(db);
 }
 
 export function approvalsRouter(deps: ApprovalsDeps): Router {
@@ -235,13 +254,13 @@ export function approvalsRouter(deps: ApprovalsDeps): Router {
   }
 
   router.get("/", async (req, res) => {
-    const viewer = sessionOf(req).user.id;
+    const { id: viewer, orgId } = sessionOf(req).user;
     const pending = await db.approvalRequest.findMany({
-      where: { status: "PENDING" },
+      where: { orgId, status: "PENDING" },
       orderBy: { createdAt: "asc" },
     });
     const recent = await db.approvalRequest.findMany({
-      where: { status: { not: "PENDING" } },
+      where: { orgId, status: { not: "PENDING" } },
       orderBy: { decidedAt: "desc" },
       take: 20,
     });
@@ -255,7 +274,10 @@ export function approvalsRouter(deps: ApprovalsDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const request = await db.approvalRequest.findUnique({ where: { id: id.data } });
+    // Another company's request looks exactly like one that does not exist (A199).
+    const request = await db.approvalRequest.findFirst({
+      where: { id: id.data, orgId: sessionOf(req).user.orgId },
+    });
     if (!request) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -265,7 +287,8 @@ export function approvalsRouter(deps: ApprovalsDeps): Router {
       ip: clientIpOf(req),
     });
     if (!result.ok) {
-      res.status(result.error === "forbidden" ? 403 : 409).json({ error: result.error });
+      const status = result.error === "not_found" ? 404 : result.error === "forbidden" ? 403 : 409;
+      res.status(status).json({ error: result.error });
       return;
     }
     res.json({ ok: true });
@@ -276,7 +299,8 @@ export function approvalsRouter(deps: ApprovalsDeps): Router {
   return router;
 }
 
-export type DecideError = "forbidden" | "own_request" | "already_decided" | "out_of_date";
+export type DecideError =
+  "not_found" | "forbidden" | "own_request" | "already_decided" | "out_of_date";
 
 /**
  * Approve or reject one request: the checks, the change itself, the audit row and the
@@ -286,11 +310,14 @@ export type DecideError = "forbidden" | "own_request" | "already_decided" | "out
 export async function decideApproval(
   deps: ApprovalsDeps,
   request: ApprovalRequest,
-  user: { id: string; role: RoleName },
+  user: { id: string; role: RoleName; orgId?: string },
   decision: "APPROVED" | "REJECTED",
   opts: { comment: string | null; ip: string | null },
 ): Promise<{ ok: true } | { ok: false; error: DecideError }> {
   const { db, now } = deps;
+  // Only someone of the request's own company may decide it (A199).
+  const deciderOrg = user.orgId ?? (await orgOfUser(db, user.id));
+  if (deciderOrg !== request.orgId) return { ok: false, error: "not_found" };
   const check = canDecideApproval(request, user);
   if (!check.ok)
     return { ok: false, error: check.reason === "not_admin" ? "forbidden" : check.reason };
@@ -309,7 +336,7 @@ export async function decideApproval(
       });
       if (claimed.count !== 1) throw new OutOfDate("already decided");
       if (decision === "APPROVED" && isApprovalAction(request.action)) {
-        if (!(await APPROVAL_ACTIONS[request.action].apply(tx, request.payload)))
+        if (!(await APPROVAL_ACTIONS[request.action].apply(tx, request.payload, request.orgId)))
           throw new OutOfDate("site changed");
       }
     });
@@ -328,6 +355,7 @@ export async function decideApproval(
     await deps.notifier?.observe?.({
       kind: "approval.requested",
       scope: request.id,
+      orgId: request.orgId,
       ok: true,
       byUserId: user.id,
       note: "Closed as out of date: the site changed after it was requested",
@@ -371,6 +399,7 @@ export async function decideApproval(
   await deps.notifier?.observe?.({
     kind: "approval.requested",
     scope: request.id,
+    orgId: request.orgId,
     ok: true,
     byUserId: user.id,
     note: self ? "Self-approved (Super Admin)" : `Request ${decision.toLowerCase()}`,
@@ -434,29 +463,42 @@ export async function decideApproval(
       summary,
       siteIds,
       userId: user.id,
+      orgId: request.orgId,
     });
   }
   return { ok: true };
 }
 
-/** Tells every other Admin that a Super Admin approved their own risky action (A134). */
+/** Tells every other Admin of the same company that a Super Admin or Owner self-approved (A134, A199). */
 async function emitSelfApproved(
   db: Db,
   notifier: SecurityNotifier | undefined,
-  input: { requestId: string; action: string; summary: string; siteIds: string[]; userId: string },
+  input: {
+    requestId: string;
+    action: string;
+    summary: string;
+    siteIds: string[];
+    userId: string;
+    orgId: string;
+  },
 ): Promise<void> {
   if (!notifier?.notify) return;
-  const admins = (await adminUserIds(db)).filter((id) => id !== input.userId);
+  const admins = (await adminUserIds(db, input.orgId)).filter((id) => id !== input.userId);
   if (admins.length === 0) return;
-  const who = await db.user.findUnique({ where: { id: input.userId }, select: { email: true } });
+  const who = await db.user.findUnique({
+    where: { id: input.userId },
+    select: { email: true, role: true },
+  });
+  const label = who?.role === "OWNER" ? "Company Owner" : "Super Admin";
   await notifier.notify({
     kind: "approval.self_approved",
-    title: "Super Admin self-approved a risky action",
-    body: `${who?.email ?? "A Super Admin"} approved their own request: ${input.summary}`,
+    title: `${label} self-approved a risky action`,
+    body: `${who?.email ?? `A ${label}`} approved their own request: ${input.summary}`,
     severity: "warning",
     siteIds: input.siteIds,
     recipientUserIds: admins,
     meta: { requestId: input.requestId, action: input.action },
+    orgId: input.orgId,
   });
 }
 

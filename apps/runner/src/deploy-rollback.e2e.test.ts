@@ -7,7 +7,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { handleJob } from "./jobs";
 import { PluginStoreReader } from "./plugin-store";
-import { SnapshotStore } from "./snapshot-store";
+import { FakeDrive } from "./testing/fake-drive";
 import { ssh2Connector } from "./ssh";
 import { MemoryVault } from "./vault";
 import { zipStore } from "./zip";
@@ -46,9 +46,9 @@ describe.runIf(host && port)(
   { timeout: 180_000 },
   () => {
     const vault = new MemoryVault();
-    const snapRoot = mkdtempSync(path.join(tmpdir(), "ulixops-e2e-snap-"));
     const pluginRoot = mkdtempSync(path.join(tmpdir(), "ulixops-e2e-plug-"));
-    const snapshots = new SnapshotStore(snapRoot);
+    // Restore points go to a fake Google Drive, never to local disk (A211).
+    const drive = new FakeDrive();
     const plugins = new PluginStoreReader(pluginRoot);
     let hostKey: string | null = null;
     const slug = "ulixops-e2e-probe";
@@ -58,10 +58,16 @@ describe.runIf(host && port)(
         value: readFileSync(keyFile, "utf8"),
         at: new Date().toISOString(),
       });
+      for (const [name, value] of Object.entries({
+        GOOGLE_DRIVE_CLIENT_ID: "cid.apps.googleusercontent.com",
+        GOOGLE_DRIVE_CLIENT_SECRET: "GOCSPX-secretvalue",
+        GOOGLE_DRIVE_REFRESH_TOKEN: "1//refreshTOKENvalue",
+        BACKUP_ENCRYPTION_KEY: ENC_KEY,
+      }))
+        vault.secrets.set(name, { value, at: new Date().toISOString() });
       mkdirSync(path.join(pluginRoot, "versions"), { recursive: true });
     });
     afterAll(() => {
-      rmSync(snapRoot, { recursive: true, force: true });
       rmSync(pluginRoot, { recursive: true, force: true });
     });
 
@@ -71,12 +77,13 @@ describe.runIf(host && port)(
       user: "wpdev",
       wpPath: "/var/www/html",
       credentialRef: "SSH_KEY_TEST_WP",
+      vaultScope: "platform",
       hostKey,
     });
     const deps = () => ({
       vault,
       ssh: ssh2Connector,
-      snapshots: { store: snapshots, encryptionKey: ENC_KEY },
+      snapshotDrive: { fetchImpl: drive.fetch, sleep: async () => undefined },
       plugins,
     });
 
@@ -163,8 +170,7 @@ describe.runIf(host && port)(
         deps(),
       )) as { ok: boolean; location: string | null };
       expect(snapshot.ok).toBe(true);
-      // Content-addressed blobs (A103) are found by location, not by backup id.
-      expect(snapshot.location).toMatch(/^quick\//);
+      expect(snapshot.location).toMatch(/^drive:/);
 
       const bad = storeZip(buildPluginZip({ slug, version: "2.0.0-broken", broken: true }));
       expect(
@@ -192,7 +198,7 @@ describe.runIf(host && port)(
               backupId: beforeBroken,
               plugin: slug,
               includesDb: false,
-              location: snapshot.location ?? undefined,
+              location: snapshot.location ?? "",
             },
             deps(),
           )) as { ok: boolean }

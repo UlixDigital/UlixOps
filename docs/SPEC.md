@@ -44,6 +44,7 @@ Security of the hub itself is the top priority: a compromised hub would expose e
 - **Phase 2:** vulnerability scanning (Wordfence Intelligence feed + Wordfence CLI), PHP version tracker, file integrity monitoring, scheduled encrypted backups to Google Drive.
 - **Phase 3:** Cloudflare DNS management (migration, editing, snapshots, change alerts), SSL & domain expiry alerts, uptime monitoring.
 - **Phase 4:** before/after visual checks (Playwright), scheduled updates, central PHP error log viewer, monthly client reports, support for non-WP Engine hosts.
+- **Phase 5 (owner request 2026-12-10, A199):** hub for sister companies. Each invited company gets its own workspace (own sites, SSH keys, users, settings, approvals, audit log), fully isolated from other companies and from Ulix Digital. Public home page with pricing; invite-only registration with mandatory 2FA; monthly Stripe subscription (1 site $39, 10 sites $290, 25 sites $625; above 25 by contact with a custom limit); a company can never have more active sites than its plan allows. Ulix Digital is the system owner: a Super Admin console lists companies, plan, payment status and site count and can invite, suspend and resume, but never opens a company's sites. A company Owner self-approves risky actions within the company (as A134). Build order: docs/ROADMAP.md Phase 5.
 
 Build Phase 1 so that later phases plug in cleanly (modular services, shared job queue, shared audit log).
 

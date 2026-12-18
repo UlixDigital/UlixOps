@@ -19,7 +19,7 @@ export default async function LoginPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  if ((await readSession()).status === "valid") redirect("/");
+  if ((await readSession()).status === "valid") redirect("/dashboard");
   const { reason } = await searchParams;
   const notice = typeof reason === "string" ? NOTICES.get(reason) : undefined;
 

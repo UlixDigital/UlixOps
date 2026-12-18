@@ -1,4 +1,4 @@
-import { can, isClientViewer, type Permission, type RoleName } from "@ulixops/shared";
+import { canWith, isClientViewer, type Permission, type RoleName } from "@ulixops/shared";
 
 export type NavIcon =
   | "dashboard"
@@ -14,7 +14,8 @@ export type NavIcon =
   | "dns"
   | "monitoring"
   | "reports"
-  | "followup";
+  | "followup"
+  | "companies";
 
 export interface NavItem {
   href: string;
@@ -27,7 +28,7 @@ export interface NavItem {
 
 // Spec 3a sidebar order. Phase 1 screens not built yet are listed with their Build Order step.
 const MAIN: NavItem[] = [
-  { href: "/", label: "Dashboard", icon: "dashboard" },
+  { href: "/dashboard", label: "Dashboard", icon: "dashboard" },
   { href: "/sites", label: "Sites", icon: "sites", permission: "sites.view" },
   { href: "/plugins", label: "Plugins", icon: "plugins", permission: "plugins.view" },
   {
@@ -45,33 +46,66 @@ const MAIN: NavItem[] = [
   { href: "/backups", label: "Backups", icon: "backups", permission: "sites.view" },
   { href: "/security", label: "Security", icon: "security", permission: "sites.view" },
   { href: "/monitoring", label: "Monitoring", icon: "monitoring", permission: "sites.view" },
-  { href: "/dns", label: "DNS", icon: "dns", permission: "sites.view" },
+  { href: "/dns", label: "Cloudflare", icon: "dns", permission: "sites.view" },
   { href: "/reports", label: "Reports", icon: "reports", permission: "dashboard.view" },
   // Not in the spec's sidebar list, but screen 12 needs a home; Admins only (agent decision A48).
   { href: "/approvals", label: "Approvals", icon: "approvals", permission: "approvals.decide" },
   { href: "/audit", label: "Audit log", icon: "audit", permission: "audit.view" },
   // Super Admin only: who saw each alert, who fixed it and whether the fix held (A158).
   { href: "/follow-up", label: "Alert follow-up", icon: "followup", permission: "alerts.track" },
+  {
+    href: "/platform/companies",
+    label: "Companies",
+    icon: "companies",
+    permission: "platform.manage",
+  },
   { href: "/settings", label: "Settings", icon: "settings", permission: "settings.manage" },
 ];
 
 /** Client Viewer sidebar (A178): tag-scoped read-only surfaces only. */
-const CLIENT_VIEWER_HREFS = new Set(["/", "/sites", "/security", "/monitoring", "/reports"]);
+const CLIENT_VIEWER_HREFS = new Set([
+  "/dashboard",
+  "/sites",
+  "/security",
+  "/monitoring",
+  "/reports",
+]);
 
 const LATER: NavItem[] = [];
 
-const visible = (items: NavItem[], role: RoleName) =>
+const visible = (items: NavItem[], role: RoleName, blocked: readonly Permission[]) =>
   items.filter((item) => {
     if (isClientViewer(role)) return CLIENT_VIEWER_HREFS.has(item.href);
-    return !item.permission || can(role, item.permission);
+    return !item.permission || canWith(role, blocked, item.permission);
   });
 
-export function navFor(role: RoleName) {
-  return { main: visible(MAIN, role), later: LATER };
+/** Ulix Digital-only areas (A199): companies see them as "Coming soon" until they can connect their own. */
+const ULIX_ONLY_HREFS = new Set(["/dns"]);
+/** Ulix Digital's own console (A202): never shown to a company, not even as "Coming soon". */
+const PLATFORM_HREFS = new Set(["/platform/companies"]);
+
+/** `platform` is true for Ulix Digital's users (the system owner). */
+export function navFor(role: RoleName, platform: boolean, blocked: readonly Permission[] = []) {
+  const all = visible(MAIN, role, blocked);
+  if (platform) return { main: all, later: LATER };
+  const main = all.filter((item) => !PLATFORM_HREFS.has(item.href));
+  return {
+    main: main.filter((item) => !ULIX_ONLY_HREFS.has(item.href)),
+    later: [
+      ...LATER,
+      ...main
+        .filter((item) => ULIX_ONLY_HREFS.has(item.href))
+        .map((item) => ({ ...item, soon: "Coming soon" })),
+    ],
+  };
 }
 
 /** Extra destinations for the command palette. */
-export function paletteLinksFor(role: RoleName): { href: string; label: string; group: string }[] {
+export function paletteLinksFor(
+  role: RoleName,
+  platform: boolean,
+  blocked: readonly Permission[] = [],
+): { href: string; label: string; group: string }[] {
   const links = [{ href: "/account", label: "My account", group: "Account" }];
   if (isClientViewer(role)) {
     links.push(
@@ -84,13 +118,15 @@ export function paletteLinksFor(role: RoleName): { href: string; label: string; 
     );
     return links;
   }
-  if (can(role, "sites.manage"))
+  if (canWith(role, blocked, "sites.manage"))
     links.push({ href: "/sites/new", label: "Add site", group: "Sites" });
-  if (can(role, "sites.view")) {
+  if (canWith(role, blocked, "sites.view")) {
     links.push({ href: "/security/malware", label: "Malware scans", group: "Security" });
     links.push({ href: "/security/integrity", label: "File integrity", group: "Security" });
-    links.push({ href: "/backups/full", label: "Full backups (Google Drive)", group: "Backups" });
-    links.push({ href: "/backups/restore", label: "Restore from backup", group: "Backups" });
+    if (platform) {
+      links.push({ href: "/backups/full", label: "Full backups (Google Drive)", group: "Backups" });
+      links.push({ href: "/backups/restore", label: "Restore from backup", group: "Backups" });
+    }
     links.push({ href: "/monitoring/uptime", label: "Uptime", group: "Monitoring" });
     links.push({ href: "/monitoring/ssl", label: "SSL & domain expiry", group: "Monitoring" });
     links.push({ href: "/monitoring/php-errors", label: "PHP errors", group: "Monitoring" });
@@ -98,19 +134,19 @@ export function paletteLinksFor(role: RoleName): { href: string; label: string; 
     links.push({ href: "/reports", label: "Monthly reports", group: "Reports" });
     links.push({ href: "/plugins/scheduled", label: "Scheduled updates", group: "Plugins" });
   }
-  if (can(role, "plugins.upload"))
+  if (canWith(role, blocked, "plugins.upload"))
     links.push({ href: "/plugins/upload", label: "Upload plugin version", group: "Plugins" });
-  if (can(role, "deploy.single") || can(role, "deploy.bulk.request"))
+  if (canWith(role, blocked, "deploy.single") || canWith(role, blocked, "deploy.bulk.request"))
     links.push({ href: "/deployments/new", label: "New deployment", group: "Deployments" });
-  if (can(role, "secrets.manage"))
+  if (canWith(role, blocked, "secrets.manage"))
     links.push({
       href: "/settings/credentials",
       label: "Credentials (SSH keys)",
       group: "Settings",
     });
-  if (can(role, "users.manage"))
+  if (canWith(role, blocked, "users.manage"))
     links.push({ href: "/settings/users", label: "Users & roles", group: "Settings" });
-  if (can(role, "settings.manage"))
+  if (platform && canWith(role, blocked, "settings.manage"))
     links.push({ href: "/settings/ip-allowlist", label: "IP allowlist", group: "Settings" });
   return links;
 }

@@ -1,5 +1,5 @@
 // Spec screen 5, Security tab (Phase 2 step 2): this site's vulnerability findings.
-import { can, IntegrityCheckList, MalwareScanList, VulnFindingList } from "@ulixops/shared";
+import { IntegrityCheckList, MalwareScanList, VulnFindingList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { FeedStatusLine } from "@/app/(app)/security/feed-status";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -35,7 +35,7 @@ export default async function SiteSecurityPage({ params }: { params: Promise<{ i
           siteId={site.id}
           scans={scans.data.scans}
           environments={site.environments.map((e) => e.kind)}
-          canScan={can(user.role, "sites.refresh") && !site.archived}
+          canScan={canUser(user, "sites.refresh") && !site.archived}
         />
       ) : (
         <Notice tone="error">Malware scans couldn&apos;t be loaded. Refresh the page.</Notice>
@@ -45,7 +45,7 @@ export default async function SiteSecurityPage({ params }: { params: Promise<{ i
           siteId={site.id}
           checks={checks.data.checks}
           environments={site.environments.map((e) => e.kind)}
-          canCheck={can(user.role, "sites.refresh") && !site.archived}
+          canCheck={canUser(user, "sites.refresh") && !site.archived}
         />
       ) : (
         <Notice tone="error">File integrity couldn&apos;t be loaded. Refresh the page.</Notice>

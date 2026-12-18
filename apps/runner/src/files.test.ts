@@ -1,6 +1,6 @@
 import { FILES_MAX_BYTES } from "@ulixops/shared";
 import { describe, expect, it, vi } from "vitest";
-import { resolveUnderWp, runSiteFiles } from "./files";
+import { isTransientSftpError, resolveUnderWp, runSiteFiles } from "./files";
 import type { SftpDirEntry, SftpSession, SshSession } from "./ssh";
 
 const target = {
@@ -9,6 +9,7 @@ const target = {
   user: "wpdev",
   wpPath: "/var/www/html",
   credentialRef: "SSH_KEY_TEST",
+  vaultScope: "platform",
   hostKey: null,
 };
 
@@ -214,5 +215,38 @@ describe("runSiteFiles", () => {
     expect(wiped).toMatchObject({ kind: "mutate", ok: true });
     expect(store.has("/var/www/html/wp-content/uploads/custom")).toBe(false);
     expect(store.has("/var/www/html/wp-content/uploads/custom/a.txt")).toBe(false);
+  });
+
+  it("rethrows connection resets so the Files pool can reconnect (A184)", async () => {
+    const store = new Map<string, { dir?: boolean; data?: Buffer }>([
+      ["/var/www/html", { dir: true }],
+    ]);
+    const sftp = fakeSftp(store);
+    sftp.listDir = async () => {
+      throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    };
+    const s: SshSession = {
+      hostKey: `SHA256:${"B".repeat(43)}`,
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      sftp: async () => sftp,
+      close: vi.fn(),
+    };
+    await expect(runSiteFiles(s, target, { kind: "list", path: "" })).rejects.toMatchObject({
+      code: "ECONNRESET",
+    });
+  });
+});
+
+describe("isTransientSftpError", () => {
+  it("detects Node and ssh2 reset shapes", () => {
+    expect(
+      isTransientSftpError(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })),
+    ).toBe(true);
+    expect(
+      isTransientSftpError(new Error("Received unexpected end-of-file from SFTP server")),
+    ).toBe(true);
+    expect(isTransientSftpError(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))).toBe(
+      false,
+    );
   });
 });

@@ -1,4 +1,5 @@
 // SSH to managed sites. The only place UlixOps opens a connection to a site (spec section 4).
+import { hasDotDotSegment } from "./path-safety";
 import { createHash } from "node:crypto";
 import type { ExecResult, SshTarget } from "@ulixops/shared";
 import { Client, type SFTPWrapper } from "ssh2";
@@ -108,10 +109,17 @@ export interface SshConnector {
 export const ssh2Connector: SshConnector = {
   connect(target, secret) {
     return new Promise((resolve, reject) => {
+      if (target.protocol === "ftp" || target.protocol === "ftps") {
+        reject(new Error("FTP/FTPS must use the FTP connector (A185)."));
+        return;
+      }
       const client = new Client();
       let presented: string | null = null;
       const auth =
-        target.authMode === "password" ? { password: secret } : { privateKey: secret };
+        target.authMode === "password" || target.authMode === "anonymous"
+          ? { password: target.authMode === "anonymous" ? "anonymous@" : secret }
+          : { privateKey: secret };
+      const username = target.authMode === "anonymous" ? "anonymous" : target.user;
       client
         .on("ready", () =>
           resolve(new Ssh2Session(client, presented ?? "", Boolean(target.nativeSftpOnly))),
@@ -127,7 +135,7 @@ export const ssh2Connector: SshConnector = {
         .connect({
           host: target.host,
           port: target.port,
-          username: target.user,
+          username,
           ...auth,
           readyTimeout: 15_000,
           // Keep pooled Files sessions alive across folder clicks (A183); 0 used to drop idle sockets.
@@ -142,6 +150,9 @@ export const ssh2Connector: SshConnector = {
 };
 
 export class Ssh2Session implements SshSession {
+  /** Reuse one SFTP subsystem per SSH socket (A184); FileZilla keeps the channel open too. */
+  private sftpCached: Promise<SftpSession> | null = null;
+
   constructor(
     private readonly client: Client,
     readonly hostKey: string,
@@ -319,10 +330,25 @@ export class Ssh2Session implements SshSession {
   }
 
   sftp(): Promise<SftpSession> {
-    return new Promise((resolve, reject) => {
+    if (!this.sftpCached) {
+      this.sftpCached = this.openSftp().catch((error) => {
+        this.sftpCached = null;
+        throw error;
+      });
+    }
+    return this.sftpCached;
+  }
+
+  /**
+   * Prefer native SFTP; if the subsystem is missing or opens then never answers
+   * ("No response from server" on SWCP, A187), fall back to ShellFs (A99) unless
+   * Files marked this target nativeSftpOnly.
+   */
+  private async openSftp(): Promise<SftpSession> {
+    const raw = await new Promise<SFTPWrapper | null>((resolve, reject) => {
       this.client.sftp((error, sftp) => {
         if (!error && sftp) {
-          resolve(new Ssh2Sftp(sftp));
+          resolve(sftp);
           return;
         }
         if (this.nativeSftpOnly) {
@@ -334,16 +360,40 @@ export class Ssh2Session implements SshSession {
           );
           return;
         }
-        // WP Engine SSH Gateway (and some hosts) refuse the SFTP subsystem; fall back to
-        // argv-only tar/cat/dd over the same SSH session (agent decision A99).
-        void import("./shell-fs")
-          .then(({ ShellFs }) => resolve(new ShellFs(this.client)))
-          .catch(reject);
+        resolve(null);
       });
     });
+    if (!raw) {
+      const { ShellFs } = await import("./shell-fs");
+      return new ShellFs(this.client);
+    }
+    const wrapped = new Ssh2Sftp(raw);
+    if (this.nativeSftpOnly) return wrapped;
+    try {
+      await Promise.race([
+        wrapped.stat("."),
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("SFTP probe timeout")), 8_000);
+        }),
+      ]);
+      return wrapped;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!/no response from server|sftp probe timeout|timed out|ECONNRESET/i.test(msg)) {
+        throw error instanceof Error ? error : new Error(msg);
+      }
+      try {
+        raw.end();
+      } catch {
+        // ignore close errors on a dead channel
+      }
+      const { ShellFs } = await import("./shell-fs");
+      return new ShellFs(this.client);
+    }
   }
 
   close() {
+    this.sftpCached = null;
     this.client.end();
   }
 }
@@ -456,7 +506,6 @@ class Ssh2Sftp implements SftpSession {
     for (const entry of entries) {
       if (entry.filename === "." || entry.filename === "..") continue;
       if (
-        entry.filename.includes("..") ||
         entry.filename.includes("/") ||
         entry.filename.includes("\\") ||
         entry.filename.includes("\0")
@@ -504,7 +553,7 @@ class Ssh2Sftp implements SftpSession {
   async writeTree(remoteDir: string, files: readonly SftpFile[]): Promise<void> {
     await this.mkdirp(remoteDir);
     for (const file of files) {
-      if (!file.path || file.path.includes("..") || file.path.startsWith("/")) {
+      if (!file.path || hasDotDotSegment(file.path) || file.path.startsWith("/")) {
         throw new Error(`Refused upload path: ${file.path}`);
       }
       const full = `${remoteDir}/${file.path}`;
@@ -532,9 +581,22 @@ class Ssh2Sftp implements SftpSession {
   }
 
   async rmTree(remotePath: string): Promise<void> {
-    const info = await this.stat(remotePath);
-    if (!info) return;
-    if (!info.isDirectory) {
+    // lstat, not stat: a symlink to a folder must be unlinked, never walked, or the folder it
+    // points at (outside this tree) would be emptied (A225).
+    const link = await new Promise<{ isDirectory: boolean; isLink: boolean } | null>(
+      (resolve, reject) => {
+        this.sftp.lstat(remotePath, (error, stats) => {
+          if (error) {
+            if (isMissing(error)) resolve(null);
+            else reject(error);
+            return;
+          }
+          resolve({ isDirectory: stats.isDirectory(), isLink: stats.isSymbolicLink() });
+        });
+      },
+    );
+    if (!link) return;
+    if (link.isLink || !link.isDirectory) {
       await this.unlink(remotePath);
       return;
     }
@@ -543,7 +605,7 @@ class Ssh2Sftp implements SftpSession {
     });
     for (const entry of entries) {
       if (entry.filename === "." || entry.filename === "..") continue;
-      if (entry.filename.includes("..") || entry.filename.includes("/")) {
+      if (entry.filename.includes("/")) {
         throw new Error(`Refused remote name: ${entry.filename}`);
       }
       await this.rmTree(`${remotePath}/${entry.filename}`);
@@ -554,7 +616,9 @@ class Ssh2Sftp implements SftpSession {
   }
 
   close() {
-    this.sftp.end();
+    // A184/A187: do not end the subsystem here. SFTP is cached on the SSH session; calling
+    // sftp.end() leaves that cache pointing at a dead channel ("No response from server" on
+    // the next op). Session.close() tears down the SSH client (and SFTP with it).
   }
 }
 

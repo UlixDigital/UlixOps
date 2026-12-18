@@ -7,6 +7,19 @@ import {
   type SiteFilesListResponse,
   type SiteFilesReadResponse,
 } from "@ulixops/shared";
+import {
+  File as FileDefault,
+  FileArchive,
+  FileCode,
+  FileCog,
+  FileImage,
+  FileJson,
+  FileKey,
+  FileText,
+  FileType,
+  Folder,
+  type LucideIcon,
+} from "lucide-react";
 import { useCallback, useEffect, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +35,60 @@ import {
   renameFileAction,
   writeFileAction,
 } from "./actions";
+
+const EXT_ICONS: Record<string, LucideIcon> = {
+  php: FileCode,
+  js: FileCode,
+  mjs: FileCode,
+  ts: FileCode,
+  css: FileCode,
+  scss: FileCode,
+  html: FileCode,
+  htm: FileCode,
+  xml: FileCode,
+  sql: FileCode,
+  sh: FileCode,
+  json: FileJson,
+  png: FileImage,
+  jpg: FileImage,
+  jpeg: FileImage,
+  gif: FileImage,
+  webp: FileImage,
+  svg: FileImage,
+  ico: FileImage,
+  avif: FileImage,
+  zip: FileArchive,
+  gz: FileArchive,
+  tar: FileArchive,
+  tgz: FileArchive,
+  rar: FileArchive,
+  "7z": FileArchive,
+  txt: FileText,
+  md: FileText,
+  log: FileText,
+  pdf: FileText,
+  csv: FileText,
+  ttf: FileType,
+  otf: FileType,
+  woff: FileType,
+  woff2: FileType,
+  htaccess: FileCog,
+  ini: FileCog,
+  conf: FileCog,
+  yml: FileCog,
+  yaml: FileCog,
+};
+
+/** Icon by entry kind and extension. Folders take the accent; files stay neutral. */
+function EntryIcon({ name, kind, secret }: { name: string; kind: string; secret: boolean }) {
+  if (kind === "dir") {
+    return <Folder aria-hidden className="size-4 shrink-0 fill-primary/15 text-primary" />;
+  }
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+  const Icon = secret ? FileKey : (EXT_ICONS[ext] ?? FileDefault);
+  return <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />;
+}
 
 function joinPath(dir: string, name: string) {
   return dir ? `${dir}/${name}` : name;
@@ -82,9 +149,11 @@ export function FilesBrowser({
         if (!res.ok) {
           if (!opts?.keepListing) setListing(null);
           setError(
-            res.error === "runner_failed" || res.error === "runner_unavailable"
-              ? "Could not reach the server. Check Faster SFTP settings (user + vault key must match Test connection) and try again."
-              : "Could not list that folder. Check the connection and try again.",
+            res.error === "connection_required"
+              ? "Save a Files connection first (host, port, logon type, user, and password or key)."
+              : res.error === "runner_failed" || res.error === "runner_unavailable"
+                ? "Could not reach the server. Check the Files connection (host, port, user, password or key) and try again."
+                : "Could not list that folder. Check the connection and try again.",
           );
           return;
         }
@@ -270,7 +339,7 @@ export function FilesBrowser({
     void (async () => {
       const buf = new Uint8Array(await file.arrayBuffer());
       let binary = "";
-      for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]!);
+      for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i] ?? 0);
       const content = btoa(binary);
       const res = await writeFileAction({
         siteId,
@@ -385,9 +454,7 @@ export function FilesBrowser({
       {(pending || busy) && !listing && (
         <p className="text-sm text-muted-foreground">Loading folder…</p>
       )}
-      {pending && listing && (
-        <p className="text-xs text-muted-foreground">Updating…</p>
-      )}
+      {pending && listing && <p className="text-xs text-muted-foreground">Updating…</p>}
 
       {creating && (
         <div className="grid gap-2 rounded-md border p-3">
@@ -552,26 +619,29 @@ export function FilesBrowser({
                   return (
                     <tr key={e.name} className="hover:bg-muted/30">
                       <td className="px-3 py-2 font-mono">
-                        {e.kind === "dir" ? (
-                          <button
-                            type="button"
-                            className="text-link hover:underline"
-                            onClick={() => refresh(rel, { keepListing: true })}
-                            disabled={pending || busy}
-                          >
-                            {e.name}/
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="text-link hover:underline"
-                            onClick={() => openFile(rel)}
-                            disabled={pending || busy}
-                          >
-                            {e.name}
-                            {secret ? " · secret" : ""}
-                          </button>
-                        )}
+                        <div className="flex items-center gap-2">
+                          <EntryIcon name={e.name} kind={e.kind} secret={secret} />
+                          {e.kind === "dir" ? (
+                            <button
+                              type="button"
+                              className="text-link hover:underline"
+                              onClick={() => refresh(rel, { keepListing: true })}
+                              disabled={pending || busy}
+                            >
+                              {e.name}/
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="text-link hover:underline"
+                              onClick={() => openFile(rel)}
+                              disabled={pending || busy}
+                            >
+                              {e.name}
+                              {secret ? " · secret" : ""}
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 py-2 text-muted-foreground">{e.kind}</td>
                       <td className="px-3 py-2 tabular-nums text-muted-foreground">

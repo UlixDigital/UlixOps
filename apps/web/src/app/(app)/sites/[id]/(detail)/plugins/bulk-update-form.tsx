@@ -137,7 +137,6 @@ export function BulkUpdateForm({
                 ? "Submitting for approval…"
                 : `Updating ${count} item${count === 1 ? "" : "s"}…`
             }
-            expectedMs={needsApproval ? 15_000 : Math.min(900_000, 45_000 * count)}
             confirm={{
               title: needsApproval
                 ? `Request approval to update ${count} item${count === 1 ? "" : "s"} on ${where}?`

@@ -1,5 +1,5 @@
 // Spec screen 11: deployment history. Live rollouts link to the progress view.
-import { can, DeploymentList } from "@ulixops/shared";
+import { DeploymentList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { NoAccess } from "@/components/no-access";
@@ -16,12 +16,12 @@ export const metadata: Metadata = { title: "Deployments · UlixOps" };
 
 export default async function DeploymentsPage() {
   const { user } = await requireSession();
-  if (!can(user.role, "deployments.view")) return <NoAccess role={user.role} what="deployments" />;
+  if (!canUser(user, "deployments.view")) return <NoAccess role={user.role} what="deployments" />;
   const res = await apiGet("/deployments", DeploymentList, await apiAuth());
   if (!res.ok)
     return <Notice tone="error">Deployments couldn&apos;t be loaded. Refresh the page.</Notice>;
   const { deployments } = res.data;
-  const canStart = can(user.role, "deploy.single") || can(user.role, "deploy.bulk.request");
+  const canStart = canUser(user, "deploy.single") || canUser(user, "deploy.bulk.request");
 
   return (
     <div className="grid gap-6">

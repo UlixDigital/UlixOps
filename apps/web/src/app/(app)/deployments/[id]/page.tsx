@@ -1,5 +1,5 @@
 // Spec screen 10: live deployment progress per target.
-import { can, DeploymentResponse, RecordId, type DeploymentView } from "@ulixops/shared";
+import { DeploymentResponse, RecordId, type DeploymentView, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import { STATUS_TONE, TARGET_TONE } from "../status";
 import { DeploymentControls } from "./controls";
 import { LiveRefresh } from "./live-refresh";
+import { BackLink } from "@/components/back-link";
 
 export const metadata: Metadata = { title: "Deployment · UlixOps" };
 
@@ -20,20 +21,18 @@ const ACTIVE = new Set(["QUEUED", "RUNNING", "PENDING_APPROVAL", "PAUSED"]);
 
 export default async function DeploymentPage({ params }: { params: Promise<{ id: string }> }) {
   const { user } = await requireSession();
-  if (!can(user.role, "deployments.view")) return <NoAccess role={user.role} what="deployments" />;
+  if (!canUser(user, "deployments.view")) return <NoAccess role={user.role} what="deployments" />;
   const { id } = await params;
   if (!RecordId.safeParse(id).success) notFound();
   const res = await apiGet(`/deployments/${id}`, DeploymentResponse, await apiAuth());
   if (!res.ok) notFound();
   const d = res.data.deployment;
-  const canControl = can(user.role, "deploy.single");
+  const canControl = canUser(user, "deploy.single");
 
   return (
     <div className="grid gap-4">
       {ACTIVE.has(d.status) && <LiveRefresh />}
-      <Link href="/deployments" className="text-sm text-muted-foreground hover:text-foreground">
-        ← Deployments
-      </Link>
+      <BackLink href="/deployments">Deployments</BackLink>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="grid gap-1">
           <h1 className="text-xl font-semibold tracking-tight">
@@ -59,9 +58,13 @@ export default async function DeploymentPage({ params }: { params: Promise<{ id:
       {d.status === "PENDING_APPROVAL" && (
         <Notice>
           Waiting for another Admin on{" "}
-          <Link href="/approvals" className="underline">
-            Approvals
-          </Link>
+          {canUser(user, "approvals.decide") ? (
+            <Link href="/approvals" className="underline">
+              Approvals
+            </Link>
+          ) : (
+            "Approvals"
+          )}
           .
         </Notice>
       )}

@@ -2,6 +2,9 @@
 import { type CredentialInfo, CredentialRef } from "@ulixops/shared";
 import { z } from "zod";
 
+/** A stored secret name: a credentialRef, plus room for the `ORG<id>__` company prefix. */
+const VaultKey = z.string().regex(/^[A-Z][A-Z0-9_]{2,127}$/);
+
 export interface Vault {
   /** The secret value (an SSH private key). Never log or return it. */
   read(name: string): Promise<string>;
@@ -10,6 +13,8 @@ export interface Vault {
   create(name: string, value: string, comment: string): Promise<void>;
   /** Overwrites an existing secret's value (integration API keys, A133). */
   replace(name: string, value: string): Promise<void>;
+  /** Removes a secret from the vault (SSH key rotation / cleanup). */
+  delete(name: string): Promise<void>;
 }
 
 export class VaultError extends Error {
@@ -91,7 +96,7 @@ export class InfisicalVault implements Vault {
   }
 
   async read(name: string): Promise<string> {
-    const ref = CredentialRef.parse(name);
+    const ref = VaultKey.parse(name);
     const res = await this.request(
       `/api/v4/secrets/${ref}?${this.scope({ viewSecretValue: "true" })}`,
     );
@@ -104,7 +109,7 @@ export class InfisicalVault implements Vault {
     const res = await this.request(`/api/v4/secrets?${this.scope({ viewSecretValue: "false" })}`);
     if (!res.ok) throw new VaultError(`Vault listing failed (HTTP ${res.status})`, "unavailable");
     return Listing.parse(await res.json())
-      .secrets.filter((s) => CredentialRef.safeParse(s.secretKey).success)
+      .secrets.filter((s) => VaultKey.safeParse(s.secretKey).success)
       .map((s) => ({
         name: s.secretKey,
         createdAt: new Date(s.createdAt).toISOString(),
@@ -114,7 +119,7 @@ export class InfisicalVault implements Vault {
   }
 
   async create(name: string, value: string, comment: string): Promise<void> {
-    const ref = CredentialRef.parse(name);
+    const ref = VaultKey.parse(name);
     const { projectId, environment, secretPath } = this.config;
     const res = await this.request(`/api/v4/secrets/${ref}`, {
       method: "POST",
@@ -134,7 +139,7 @@ export class InfisicalVault implements Vault {
   }
 
   async replace(name: string, value: string): Promise<void> {
-    const ref = CredentialRef.parse(name);
+    const ref = VaultKey.parse(name);
     const { projectId, environment, secretPath } = this.config;
     const res = await this.request(`/api/v4/secrets/${ref}`, {
       method: "PATCH",
@@ -142,6 +147,18 @@ export class InfisicalVault implements Vault {
     });
     if (res.status === 404) throw new VaultError(`"${ref}" is not in the vault`, "not_found");
     if (!res.ok) throw new VaultError(`Vault write failed (HTTP ${res.status})`, "unavailable");
+  }
+
+  async delete(name: string): Promise<void> {
+    const ref = VaultKey.parse(name);
+    const { projectId, environment, secretPath } = this.config;
+    // Infisical v4 reads these from the JSON body. A query string is ignored and returns 400.
+    const res = await this.request(`/api/v4/secrets/${ref}`, {
+      method: "DELETE",
+      body: JSON.stringify({ projectId, environment, secretPath, type: "shared" }),
+    });
+    if (res.status === 404) throw new VaultError(`"${ref}" is not in the vault`, "not_found");
+    if (!res.ok) throw new VaultError(`Vault delete failed (HTTP ${res.status})`, "unavailable");
   }
 }
 
@@ -172,5 +189,64 @@ export class MemoryVault implements Vault {
   async replace(name: string, value: string): Promise<void> {
     if (!this.secrets.has(name)) throw new VaultError(`"${name}" is not in the vault`, "not_found");
     this.secrets.set(name, { value, at: new Date().toISOString() });
+  }
+
+  async delete(name: string): Promise<void> {
+    if (!this.secrets.has(name)) throw new VaultError(`"${name}" is not in the vault`, "not_found");
+    this.secrets.delete(name);
+  }
+}
+
+/** Prefix of every company-owned secret name (A199): `ORG<SCOPE>__<credentialRef>`. */
+const SCOPED_NAME = /^ORG[A-Z0-9]{20,40}__/;
+
+/**
+ * A view of the vault limited to one company (A199). A company's secrets are stored as
+ * `ORG<orgId>__<name>`, so whatever credentialRef a company enters, it can only read, list,
+ * create or delete its own. Without a scope (Ulix Digital, the platform org) every company
+ * secret is invisible and untouchable.
+ */
+export class ScopedVault implements Vault {
+  private readonly prefix: string | null;
+
+  constructor(
+    private readonly inner: Vault,
+    scope: string | undefined,
+  ) {
+    // "platform" and undefined (integration jobs with no target) are Ulix Digital's own vault.
+    this.prefix = scope && scope !== "platform" ? `ORG${scope.toUpperCase()}__` : null;
+  }
+
+  private name(name: string): string {
+    // The name a person or job gives is limited to 64 characters; the stored name (with the
+    // company prefix) is longer, which VaultKey allows (A225).
+    CredentialRef.parse(name);
+    if (SCOPED_NAME.test(name)) throw new VaultError("secret not found", "not_found");
+    return this.prefix ? this.prefix + name : name;
+  }
+
+  async read(name: string): Promise<string> {
+    return this.inner.read(this.name(name));
+  }
+
+  async list(): Promise<CredentialInfo[]> {
+    const all = await this.inner.list();
+    if (!this.prefix) return all.filter((c) => !SCOPED_NAME.test(c.name));
+    const prefix = this.prefix;
+    return all
+      .filter((c) => c.name.startsWith(prefix))
+      .map((c) => ({ ...c, name: c.name.slice(prefix.length) }));
+  }
+
+  async create(name: string, value: string, comment: string): Promise<void> {
+    return this.inner.create(this.name(name), value, comment);
+  }
+
+  async replace(name: string, value: string): Promise<void> {
+    return this.inner.replace(this.name(name), value);
+  }
+
+  async delete(name: string): Promise<void> {
+    return this.inner.delete(this.name(name));
   }
 }

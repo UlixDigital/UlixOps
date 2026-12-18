@@ -2,12 +2,13 @@
 // then the requester has 24 hours to enter the key once. The value is sealed to the runner's
 // in-memory public key here, so only ciphertext goes on the queue, and it is stored only in
 // the vault. It is never logged, audited, stored in Postgres, or returned.
-import { constants, publicEncrypt } from "node:crypto";
+import { constants, createCipheriv, publicEncrypt, randomBytes } from "node:crypto";
 import {
   API_KEY_WINDOW_MS,
   ApiKeyName,
   type ApiKeyStatus,
   apiKeyValueFor,
+  can,
   CredentialsListResult,
   RecordId,
   SealKeyResult,
@@ -40,31 +41,61 @@ const ACTION = "apikey.set";
 // Approvals being used right now (one API process), so one approval can't be used twice at once.
 const inFlight = new Set<string>();
 
-function payloadOf(row: ApprovalRequest): { kind?: unknown; usedAt?: unknown } {
-  return (row.payload ?? {}) as { kind?: unknown; usedAt?: unknown };
+function payloadOf(row: ApprovalRequest): {
+  kind?: unknown;
+  usedAt?: unknown;
+  canceledAt?: unknown;
+} {
+  return (row.payload ?? {}) as { kind?: unknown; usedAt?: unknown; canceledAt?: unknown };
 }
 
-/** An approved, unused request still inside its window. */
+/** An approved request, neither used nor canceled, still inside its window. */
 function usable(row: ApprovalRequest, at: Date): boolean {
   return (
     row.status === "APPROVED" &&
     payloadOf(row).usedAt === undefined &&
+    payloadOf(row).canceledAt === undefined &&
     row.decidedAt !== null &&
     at.getTime() - row.decidedAt.getTime() < API_KEY_WINDOW_MS
   );
 }
 
-/** Seal a value to the runner's current public key (RSA-OAEP, SHA-256). */
+/** Largest value one RSA-3072 OAEP (SHA-256) block can hold: 384 - 2 * 32 - 2 bytes. */
+const RSA_BLOCK_MAX = 318;
+
+/**
+ * Seal a value to the runner's current public key (RSA-OAEP, SHA-256). A value too long for one
+ * RSA block (a Jira config with its API token, A231) is sealed as an envelope: a random
+ * AES-256-GCM key wrapped by RSA, then IV, ciphertext and tag. The runner tells them apart by
+ * length (`SealKeys.open`).
+ */
 export function sealTo(publicKey: string, value: string): string {
-  return publicEncrypt(
-    { key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
-    Buffer.from(value, "utf8"),
-  ).toString("base64");
+  const wrap = (data: Buffer) =>
+    publicEncrypt(
+      { key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+      data,
+    );
+  const plain = Buffer.from(value, "utf8");
+  if (plain.length <= RSA_BLOCK_MAX) return wrap(plain).toString("base64");
+  const key = randomBytes(32);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([wrap(key), iv, body, cipher.getAuthTag()]).toString("base64");
 }
 
 export function apiKeysRouter(deps: ApiKeyDeps): Router {
   const { db, now } = deps;
   const router = Router();
+  // Integration keys (Wordfence, Cloudflare, Google Drive) are Ulix Digital's own, hub-wide
+  // secrets: companies cannot see or change them (A199). 404 so the feature looks absent.
+  router.use((req, res, next) => {
+    if (!sessionOf(req).org.isPlatform) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    next();
+  });
 
   function nameOf(req: Request, res: Response): ApiKeyName | null {
     const name = ApiKeyName.safeParse(String(req.params.name ?? "").toUpperCase());
@@ -75,9 +106,10 @@ export function apiKeysRouter(deps: ApiKeyDeps): Router {
     return name.data;
   }
 
-  async function openRequest(name: ApiKeyName, at: Date) {
+  async function openRequest(orgId: string, name: ApiKeyName, at: Date) {
     const rows = await db.approvalRequest.findMany({
       where: {
+        orgId,
         action: ACTION,
         status: { in: ["PENDING", "APPROVED"] },
         payload: { path: ["kind"], equals: name },
@@ -95,14 +127,17 @@ export function apiKeysRouter(deps: ApiKeyDeps): Router {
     let setAt: string | null = null;
     let vaultReachable = true;
     try {
-      const raw = await deps.runner.run({ type: "credentials.list" }, 10_000);
+      const raw = await deps.runner.run(
+        { type: "credentials.list", vaultScope: "platform" },
+        10_000,
+      );
       setAt =
         CredentialsListResult.parse(raw).credentials.find((c) => c.name === name)?.updatedAt ??
         null;
     } catch {
       vaultReachable = false;
     }
-    const open = await openRequest(name, at);
+    const open = await openRequest(sessionOf(req).user.orgId, name, at);
     const requester = open
       ? await db.user.findUnique({ where: { id: open.requestedById }, select: { email: true } })
       : null;
@@ -116,6 +151,9 @@ export function apiKeysRouter(deps: ApiKeyDeps): Router {
             status: open.status === "APPROVED" ? "APPROVED" : "PENDING",
             ownRequest: open.requestedById === sessionOf(req).user.id,
             requestedBy: requester?.email ?? null,
+            canCancel:
+              open.requestedById === sessionOf(req).user.id ||
+              can(sessionOf(req).user.role, "approvals.self"),
             usableUntil:
               open.status === "APPROVED" && open.decidedAt
                 ? new Date(open.decidedAt.getTime() + API_KEY_WINDOW_MS).toISOString()
@@ -131,11 +169,11 @@ export function apiKeysRouter(deps: ApiKeyDeps): Router {
     if (!name) return;
     const at = now();
     // Only one open request per key: pending, or approved and not yet used.
-    if (await openRequest(name, at)) {
+    const { user } = sessionOf(req);
+    if (await openRequest(user.orgId, name, at)) {
       res.status(409).json({ error: "already_pending" });
       return;
     }
-    const { user } = sessionOf(req);
     const result = await requestApproval(
       db,
       {
@@ -162,6 +200,60 @@ export function apiKeysRouter(deps: ApiKeyDeps): Router {
     res.status(201).json({ id: result.id, selfApproved });
   });
 
+  // Cancel the open request (pending, or approved and not yet used) so the key is free to be
+  // requested again. The requester can always cancel; a Super Admin can cancel anyone's, so a
+  // forgotten approved request never locks the others out until its 24 hours run out.
+  router.delete("/:name/request", async (req, res) => {
+    const name = nameOf(req, res);
+    if (!name) return;
+    const { user } = sessionOf(req);
+    const at = now();
+    const open = await openRequest(user.orgId, name, at);
+    if (!open) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const record = (result: string) =>
+      audit(
+        db,
+        {
+          userId: user.id,
+          action: "credential.apikey.cancel",
+          result,
+          ip: clientIpOf(req),
+          meta: { name, requestId: open.id, requestedById: open.requestedById },
+        },
+        now(),
+      );
+    if (open.requestedById !== user.id && !can(user.role, "approvals.self")) {
+      await record("denied");
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    if (inFlight.has(open.id)) {
+      // The value is being stored right now; let that finish.
+      res.status(409).json({ error: "already_pending" });
+      return;
+    }
+    // A pending request also leaves the Approvals queue (closed as rejected); an approved one
+    // keeps its status and is just made unusable.
+    const closed = await db.approvalRequest.updateMany({
+      where: { id: open.id, status: open.status },
+      data: {
+        payload: { ...(open.payload as Prisma.JsonObject), canceledAt: at.toISOString() },
+        ...(open.status === "PENDING"
+          ? { status: "REJECTED", decidedById: user.id, decidedAt: at, comment: "Canceled" }
+          : {}),
+      },
+    });
+    if (closed.count !== 1) {
+      res.status(409).json({ error: "already_decided" });
+      return;
+    }
+    await record("success");
+    res.json({ ok: true });
+  });
+
   router.put("/:name", async (req, res) => {
     const name = nameOf(req, res);
     if (!name) return;
@@ -177,7 +269,9 @@ export function apiKeysRouter(deps: ApiKeyDeps): Router {
     const ip = clientIpOf(req);
     const at = now();
     const approvalId = RecordId.parse(body.data.approvalId);
-    const approval = await db.approvalRequest.findUnique({ where: { id: approvalId } });
+    const approval = await db.approvalRequest.findFirst({
+      where: { id: approvalId, orgId: user.orgId },
+    });
     const record = (result: string, meta: Prisma.InputJsonObject = {}) =>
       audit(
         db,

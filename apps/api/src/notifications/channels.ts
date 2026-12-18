@@ -1,98 +1,54 @@
-// Email (SMTP) and Slack webhook delivery. Failures are logged; callers must not throw upward.
-import nodemailer from "nodemailer";
+// Email and Jira task delivery. The mail server and Jira settings are entered in Settings →
+// Credentials and live only in the vault, so the runner does the actual sending (A217, see
+// runner-channels.ts). Failures are logged; callers must not throw upward.
 
 export interface MailAttachment {
   filename: string;
   content: Buffer;
   contentType: string;
+  /** Inline image for the HTML body (`cid:` reference) rather than a download. */
+  cid?: string;
 }
 
 export interface MailMessage {
   to: string[];
+  cc?: string[];
+  bcc?: string[];
   subject: string;
+  /** Plain-text fallback. */
   text: string;
+  /** Branded HTML version (see mail/template.ts). */
+  html?: string;
   /** Optional binary attachments (monthly report PDFs, A164). */
   attachments?: MailAttachment[];
 }
 
 export interface Mailer {
   send(message: MailMessage): Promise<void>;
+  /** False until a mail server is saved. Absent = always ready (tests). */
+  isConfigured?(): Promise<boolean>;
 }
 
-export interface SlackPoster {
-  post(text: string): Promise<void>;
+export interface JiraTask {
+  summary: string;
+  /** Plain text; lines become paragraphs. */
+  description: string;
 }
 
-/** Builds a nodemailer transport from SMTP_URL (smtp:// or smtps://). */
-export function createSmtpMailer(smtpUrl: string, from: string): Mailer | null {
-  let parsed: URL;
+export interface JiraTasks {
+  /** Creates one task and returns its key (e.g. OPS-123). */
+  create(task: JiraTask): Promise<string>;
+  isConfigured?(): Promise<boolean>;
+}
+
+/** True when the channel exists and, if it can say, is set up. */
+export async function channelReady(
+  channel: { isConfigured?(): Promise<boolean> } | null | undefined,
+): Promise<boolean> {
+  if (!channel) return false;
   try {
-    parsed = new URL(smtpUrl);
+    return channel.isConfigured ? await channel.isConfigured() : true;
   } catch {
-    return null;
-  }
-  if (parsed.protocol !== "smtp:" && parsed.protocol !== "smtps:") return null;
-  if (!parsed.hostname) return null;
-
-  const secure = parsed.protocol === "smtps:" || parsed.port === "465";
-  const port = parsed.port ? Number(parsed.port) : secure ? 465 : 587;
-  const transporter = nodemailer.createTransport({
-    host: parsed.hostname,
-    port,
-    secure,
-    auth:
-      parsed.username || parsed.password
-        ? {
-            user: decodeURIComponent(parsed.username),
-            pass: decodeURIComponent(parsed.password),
-          }
-        : undefined,
-  });
-
-  return {
-    async send(message) {
-      if (message.to.length === 0) return;
-      await transporter.sendMail({
-        from,
-        to: message.to.join(", "),
-        subject: message.subject,
-        text: message.text,
-        attachments: message.attachments?.map((a) => ({
-          filename: a.filename,
-          content: a.content,
-          contentType: a.contentType,
-        })),
-      });
-    },
-  };
-}
-
-export function createSlackPoster(webhookUrl: string): SlackPoster | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(webhookUrl);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "https:") return null;
-
-  return {
-    async post(text) {
-      const res = await fetch(webhookUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: text.slice(0, 3000) }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) throw new Error(`Slack webhook HTTP ${res.status}`);
-    },
-  };
-}
-
-export function defaultMailFrom(publicUrl: string): string {
-  try {
-    return `UlixOps <noreply@${new URL(publicUrl).hostname}>`;
-  } catch {
-    return "UlixOps <noreply@localhost>";
+    return false;
   }
 }

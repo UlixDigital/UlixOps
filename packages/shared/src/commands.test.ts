@@ -291,6 +291,21 @@ describe("toArgv", () => {
       "core",
       "version",
     ]);
+    expect(
+      toArgv(
+        { op: "core.version" },
+        { wpPath: "/var/www/html", wpCliPhp: "/usr/bin/php8.2", wpBin: "/usr/local/bin/wp" },
+      ),
+    ).toEqual(["/usr/bin/php8.2", "/usr/local/bin/wp", "--path=/var/www/html", "core", "version"]);
+    expect(() =>
+      toArgv({ op: "core.version" }, { wpPath: "/var/www/html", wpCliPhp: "/usr/bin/php8.2" }),
+    ).toThrow(/wpBin/);
+    expect(() =>
+      toArgv(
+        { op: "core.version" },
+        { wpPath: "/var/www/html", wpCliPhp: "/usr/bin/python3", wpBin: "/usr/local/bin/wp" },
+      ),
+    ).toThrow();
     expect(toArgv({ op: "cli.info" })).toEqual(["wp", "cli", "info", "--format=json"]);
     for (const wpPath of [
       "relative/path",

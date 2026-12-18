@@ -126,7 +126,7 @@ export function SiteQuickActions({
   const [stagingFilter, setStagingFilter] = useState<StagingFilter>("all");
   const [tagFilter, setTagFilter] = useState("");
   const [running, setRunning] = useState(false);
-  const [progress, setProgress] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [results, setResults] = useState<SiteResult[] | null>(null);
 
   const filtered = useMemo(() => {
@@ -181,20 +181,12 @@ export function SiteQuickActions({
   }
 
   async function runSequential(action: QuickAction) {
-    const label =
-      action === "test"
-        ? "Test connection"
-        : action === "inventory"
-          ? "Refresh inventory"
-          : action === "updates"
-            ? "Check for updates"
-            : "Health check";
     // One HTTP call per site, in order — not a bulk job; route stays stable across deploys (A119).
     const collected: SiteResult[] = [];
     for (let i = 0; i < selected.length; i++) {
       const site = selected[i];
       if (!site) continue;
-      setProgress(`${label}: ${site.name} (${i + 1} of ${selected.length})…`);
+      setProgress({ done: i + 1, total: selected.length });
       collected.push(await runOne(action, site, envKind));
     }
     setProgress(null);
@@ -249,7 +241,7 @@ export function SiteQuickActions({
       </CardHeader>
       {open && (
         <CardContent className="grid gap-4 border-t pt-4">
-          <BusyOverlay pending={running} label={progress ?? "Working…"} expectedMs={45_000} />
+          <BusyOverlay pending={running} label="Working…" progress={progress ?? undefined} />
 
           <div className="grid gap-2">
             <label className="grid gap-1.5 text-sm">

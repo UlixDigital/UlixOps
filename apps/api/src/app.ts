@@ -1,6 +1,7 @@
 import { ROLE_PERMISSIONS } from "@ulixops/shared";
 import express, { type ErrorRequestHandler } from "express";
 import helmet from "helmet";
+import { logBackgroundError } from "./background";
 import { accountRouter } from "./account/routes";
 import { approvalsRouter } from "./approvals/routes";
 import { alertsRouter, auditRouter } from "./audit/routes";
@@ -12,9 +13,16 @@ import { deploymentsRouter, onDeployBulkDecided } from "./deployments/routes";
 import { authenticate, sessionOf } from "./http/guard";
 import { notificationsRouter } from "./notifications/routes";
 import { trackingRouter } from "./alerts/tracking";
+import { type AlertJiraService, createAlertJira, createRunnerJiraGateway } from "./alerts/jira";
 import { logNotifier, type SecurityNotifier } from "./notify";
 import type { RunnerClient } from "./runner/client";
-import { internalRouter, settingsRouter } from "./settings/routes";
+import { settingsRouter } from "./settings/routes";
+import { companyStatusGuard } from "./http/company-guard";
+import { ulixIpGuard } from "./http/ip-guard";
+import { companiesRouter } from "./orgs/companies";
+import { billingRouter } from "./billing/routes";
+import { stripeWebhook } from "./billing/webhook";
+import type { BillingConfig } from "./env";
 import { pluginsRouter } from "./plugins/routes";
 import type { PluginStore } from "./plugins/store";
 import { healthSiteRouter } from "./health/routes";
@@ -30,6 +38,7 @@ import { siteVulnerabilitiesRouter, vulnerabilitiesRouter } from "./vulnerabilit
 import { malwareRouter, siteMalwareRouter } from "./malware/routes";
 import { integrityRouter, siteIntegrityRouter } from "./integrity/routes";
 import { onRestoreDecided } from "./full-backups/restore";
+import { companyDriveRouter } from "./company-drive/routes";
 import { fullBackupsRouter, siteBackupRouter } from "./full-backups/routes";
 import { monitoringRouter, siteMonitoringRouter } from "./monitoring/routes";
 import { dnsRouter } from "./dns/routes";
@@ -51,20 +60,29 @@ export interface AppDeps {
   /** Keys setup-link tokens; the same SESSION_SECRET the AuthService uses. */
   sessionSecret?: string;
   publicUrl?: string;
+  /** Stripe billing for companies (A204); null or absent = off. */
+  billing?: BillingConfig | null;
   envAllowedIps?: string[];
   configured?: Record<string, boolean>;
+  /** Live "is it set up" for email, Jira and WP Engine, read from the vault (A217). */
+  integrationStatus?: () => Promise<Record<string, boolean>>;
+  /** Jira tickets of alerts (A231); built from the runner when left out. */
+  alertJira?: AlertJiraService;
   /** The only way to reach sites or the vault (step 5). */
   runner?: RunnerClient;
   /** Where plugin ZIPs are kept (step 7). */
   pluginStore?: PluginStore;
-  /** Encrypted quick snapshots on disk (step 8); API deletes expired files only. */
+  /** Quick snapshots live only on Google Drive (A211); the API deletes expired ones via the runner. */
   snapshotStore?: SnapshotStore;
   /** Before/after PNGs for visual checks (A163). */
   visualStore?: VisualStore;
   defaultRetentionDays?: number;
+  /** Redis round-trip for Settings → Server health (A217). */
+  redisPing?: () => Promise<unknown>;
 }
 
-const SIGNED_IN_PATHS = [
+/** Every area that requires a signed-in user. orgs/isolation.int.test.ts must cover each. */
+export const SIGNED_IN_PATHS = [
   "/me",
   "/account",
   "/users",
@@ -83,11 +101,14 @@ const SIGNED_IN_PATHS = [
   "/malware-scans",
   "/integrity-checks",
   "/full-backups",
+  "/company-drive",
   "/monitoring",
   "/visual-checks",
   "/dns",
   "/auto-updates",
   "/reports",
+  "/platform",
+  "/billing",
 ];
 
 export function createApp(deps: AppDeps = {}) {
@@ -105,8 +126,26 @@ export function createApp(deps: AppDeps = {}) {
       frameguard: { action: "deny" },
     }),
   );
-  // 2 MiB so site file-manager writes (A179, ≤ 1 MiB payload + base64) fit; other routes stay Zod-capped.
-  app.use(express.json({ limit: "2mb" }));
+  // Stripe signs the exact bytes it sends, so its webhook gets the raw body, before JSON parsing.
+  if (deps.db)
+    app.post(
+      "/billing/webhook",
+      express.raw({ type: "*/*", limit: "1mb" }),
+      stripeWebhook({
+        db: deps.db,
+        now: deps.now ?? (() => new Date()),
+        billing: deps.billing ?? null,
+      }),
+    );
+  // Bodies are parsed before sign-in, so keep the default small (A225). Only the site file-manager
+  // write (A179, ≤ 1 MiB payload + base64) gets 2 MiB; that route still needs sites.manage.
+  const smallJson = express.json({ limit: "100kb" });
+  const fileWriteJson = express.json({ limit: "2mb" });
+  app.use((req, res, next) =>
+    req.method === "PUT" && /^\/sites\/[^/]+\/environments\/[^/]+\/files\/content$/.test(req.path)
+      ? fileWriteJson(req, res, next)
+      : smallJson(req, res, next),
+  );
 
   app.get("/healthz", (_req, res) => {
     res.json({ status: "ok" });
@@ -119,7 +158,6 @@ export function createApp(deps: AppDeps = {}) {
     const db = deps.db;
     const now = deps.now ?? (() => new Date());
     const guarded = { db, now };
-    app.use("/internal", internalRouter({ db }));
     app.use(
       SIGNED_IN_PATHS,
       (_req, res, next) => {
@@ -127,6 +165,8 @@ export function createApp(deps: AppDeps = {}) {
         next();
       },
       authenticate(deps.auth),
+      ulixIpGuard({ db, envAllowedIps: deps.envAllowedIps ?? [] }),
+      companyStatusGuard,
     );
     app.get("/me", (req, res) => {
       const { user } = sessionOf(req);
@@ -142,8 +182,38 @@ export function createApp(deps: AppDeps = {}) {
         publicUrl: deps.publicUrl ?? "http://localhost:3000",
       }),
     );
+    app.use(
+      "/billing",
+      billingRouter({
+        ...guarded,
+        runner: deps.runner,
+        publicUrl: deps.publicUrl ?? "http://localhost:3000",
+        billing: deps.billing ?? null,
+      }),
+    );
+    app.use(
+      "/platform/companies",
+      companiesRouter({
+        ...guarded,
+        sessionSecret: deps.sessionSecret ?? "",
+        publicUrl: deps.publicUrl ?? "http://localhost:3000",
+      }),
+    );
     const notifier = deps.notifier ?? logNotifier;
-    const configured = deps.configured ?? {};
+    const alertJira =
+      deps.alertJira ??
+      (deps.runner
+        ? createAlertJira({
+            db,
+            now,
+            jira: createRunnerJiraGateway(deps.runner),
+            publicUrl: deps.publicUrl ?? "http://localhost:3000",
+          })
+        : undefined);
+    const configured = async (): Promise<Record<string, boolean>> => ({
+      ...deps.configured,
+      ...(deps.integrationStatus ? await deps.integrationStatus() : {}),
+    });
     app.use(
       "/settings",
       settingsRouter({
@@ -151,18 +221,20 @@ export function createApp(deps: AppDeps = {}) {
         envAllowedIps: deps.envAllowedIps ?? [],
         configured,
         defaultRetentionDays: deps.defaultRetentionDays ?? 7,
+        redisPing: deps.redisPing,
       }),
     );
     app.use("/audit", auditRouter(guarded));
     app.use("/alerts", alertsRouter(guarded));
-    app.use("/alert-tracking", trackingRouter(guarded));
+    app.use("/alert-tracking", trackingRouter({ ...guarded, jira: alertJira }));
     app.use(
       "/notifications",
       notificationsRouter({
         ...guarded,
-        configured: {
-          email: Boolean(configured.smtp),
-          slack: Boolean(configured.slack),
+        jira: alertJira,
+        configured: async () => {
+          const c = await configured();
+          return { email: Boolean(c.smtp), jira: Boolean(c.jira) };
         },
       }),
     );
@@ -175,6 +247,8 @@ export function createApp(deps: AppDeps = {}) {
         now,
         notifier,
         mailer: deps.mailer ?? null,
+        runner: deps.runner,
+        publicUrl: deps.publicUrl ?? "http://localhost:3000",
       }),
     );
     if (deps.runner) {
@@ -206,6 +280,15 @@ export function createApp(deps: AppDeps = {}) {
       app.use(
         "/full-backups",
         fullBackupsRouter({ ...siteDeps, publicUrl: deps.publicUrl ?? "http://localhost:3000" }),
+      );
+      app.use(
+        "/company-drive",
+        companyDriveRouter({
+          db,
+          now,
+          runner: siteDeps.runner,
+          publicUrl: deps.publicUrl ?? "http://localhost:3000",
+        }),
       );
       app.use("/malware-scans", malwareRouter(siteDeps));
       app.use("/integrity-checks", integrityRouter(siteDeps));
@@ -252,8 +335,11 @@ export function createApp(deps: AppDeps = {}) {
               onRestoreDecided(siteDeps, decision, restoreId, decidedById),
             onDnsRollbackDecided: (decision, rollbackId, decidedById) =>
               onDnsRollbackDecided(siteDeps, decision, rollbackId, decidedById),
-            onDebugLogBulkApproved: (ids, requestedById) =>
-              void enableLoggingBulk(siteDeps, ids, requestedById),
+            onDebugLogBulkApproved: (ids, requestedById) => {
+              void enableLoggingBulk(siteDeps, ids, requestedById).catch(
+                logBackgroundError("debuglog bulk enable"),
+              );
+            },
             onBulkUpdateApproved: (payload, decidedById, requestId, requesterId) => {
               const parsed = payload as {
                 siteId?: string;
@@ -296,8 +382,11 @@ export function createApp(deps: AppDeps = {}) {
               onRestoreDecided(siteDeps, decision, restoreId, decidedById),
             onDnsRollbackDecided: (decision, rollbackId, decidedById) =>
               onDnsRollbackDecided(siteDeps, decision, rollbackId, decidedById),
-            onDebugLogBulkApproved: (ids, requestedById) =>
-              void enableLoggingBulk(siteDeps, ids, requestedById),
+            onDebugLogBulkApproved: (ids, requestedById) => {
+              void enableLoggingBulk(siteDeps, ids, requestedById).catch(
+                logBackgroundError("debuglog bulk enable"),
+              );
+            },
           }),
         );
       }

@@ -1,7 +1,12 @@
 // Spec screen 5, Overview: per environment, the connection (Test connection, pinned host key),
 // inventory summary, and health (step 9); the site's last deploy (step 10) and last full backup
 // on Google Drive (A145).
-import { can, DeploymentList, FullBackupList } from "@ulixops/shared";
+import {
+  DeploymentList,
+  FullBackupList,
+  overviewUsesFilesPassword,
+  canUser,
+} from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ActionForm } from "@/components/action-form";
@@ -44,11 +49,11 @@ export default async function SiteOverviewPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<{ autotest?: string }>;
 }) {
-  const { user } = await requireSession();
+  const { user, org } = await requireSession();
   const site = await loadSite((await params).id);
   const autotest = (await searchParams).autotest === "1";
-  const manage = can(user.role, "sites.manage");
-  const refresh = can(user.role, "sites.refresh");
+  const manage = canUser(user, "sites.manage");
+  const refresh = canUser(user, "sites.refresh");
   const hidden = <input type="hidden" name="siteId" value={site.id} />;
   const overall = siteHealthStatus(site);
   const production = site.environments.find((e) => e.kind === "PRODUCTION");
@@ -58,13 +63,15 @@ export default async function SiteOverviewPage({
   const testKinds = site.environments.map((e) => e.kind);
   const auth = await apiAuth();
   const [deploys, backups] = await Promise.all([
-    can(user.role, "deployments.view")
+    canUser(user, "deployments.view")
       ? apiGet(`/deployments?siteId=${site.id}&limit=1`, DeploymentList, auth)
       : null,
-    apiGet(`/full-backups?siteId=${site.id}&status=READY&limit=1`, FullBackupList, auth),
+    org.isPlatform
+      ? apiGet(`/full-backups?siteId=${site.id}&status=READY&limit=1`, FullBackupList, auth)
+      : null,
   ]);
   const lastDeploy = deploys?.ok ? (deploys.data.deployments[0] ?? null) : null;
-  const lastBackup = backups.ok ? (backups.data.backups[0] ?? null) : null;
+  const lastBackup = backups?.ok ? (backups.data.backups[0] ?? null) : null;
 
   return (
     <div className="grid gap-4">
@@ -147,7 +154,11 @@ export default async function SiteOverviewPage({
               <>
                 <span className="text-lg font-semibold">—</span>
                 <span className="text-xs text-muted-foreground">
-                  {backups.ok ? "No full backup on Drive yet · " : "Couldn't load backups · "}
+                  {backups === null
+                    ? "See "
+                    : backups.ok
+                      ? "No full backup on Drive yet · "
+                      : "Couldn't load backups · "}
                   <Link href={`/sites/${site.id}/snapshots`} className="hover:underline">
                     snapshots
                   </Link>
@@ -158,12 +169,24 @@ export default async function SiteOverviewPage({
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      {/* One environment: a full-width panel. Production and staging: side by side. */}
+      <div className={cn("grid gap-4", site.environments.length > 1 && "lg:grid-cols-2")}>
         {site.environments.map((env) => {
           const status = connectionStatus(env);
           const health = healthStatus(env);
           const inv = env.inventory;
           const blocked = remoteBlocker(site, env);
+          const filesPassword = overviewUsesFilesPassword({
+            sshHost: env.sshHost,
+            sshPort: env.sshPort,
+            sshUser: env.sshUser,
+            filesHost: env.filesSftp?.host ?? null,
+            filesPort: env.filesSftp?.port ?? null,
+            filesUser: env.filesSftp?.user ?? null,
+            filesProtocol: env.filesSftp?.protocol ?? null,
+            filesLogon: env.filesSftp?.logonType ?? null,
+            passwordStored: env.filesSftp?.passwordSet ?? false,
+          });
           return (
             <Card key={env.kind}>
               <CardHeader className="flex flex-row items-start justify-between gap-2">
@@ -208,10 +231,22 @@ export default async function SiteOverviewPage({
                   <dd className="font-mono text-xs break-all">
                     {env.sshUser}@{env.sshHost}:{env.sshPort}
                   </dd>
-                  <dt className="text-muted-foreground">WordPress path</dt>
+                  <dt className="text-muted-foreground">
+                    {site.platform === "CUSTOM" ? "Site path" : "WordPress path"}
+                  </dt>
                   <dd className="font-mono text-xs break-all">{env.wpPath}</dd>
-                  <dt className="text-muted-foreground">SSH key</dt>
-                  <dd className="font-mono text-xs">{env.credentialRef}</dd>
+                  {env.wpCliPhp ? (
+                    <>
+                      <dt className="text-muted-foreground">WP-CLI PHP</dt>
+                      <dd className="font-mono text-xs break-all">{env.wpCliPhp}</dd>
+                    </>
+                  ) : null}
+                  <dt className="text-muted-foreground">
+                    {filesPassword ? "SSH login" : "SSH key"}
+                  </dt>
+                  <dd className={filesPassword ? undefined : "font-mono text-xs"}>
+                    {filesPassword ? "Files password (same host)" : env.credentialRef}
+                  </dd>
                   <dt className="text-muted-foreground">Host key</dt>
                   <dd className="font-mono text-xs break-all">
                     {env.hostKey ?? (
@@ -220,9 +255,13 @@ export default async function SiteOverviewPage({
                   </dd>
                   <dt className="text-muted-foreground">Versions</dt>
                   <dd>
-                    {env.wpVersion
-                      ? `WordPress ${env.wpVersion} · PHP ${env.phpVersion ?? "?"} · WP-CLI ${env.wpCliVersion ?? "?"}`
-                      : "—"}
+                    {site.platform === "CUSTOM"
+                      ? env.phpVersion
+                        ? `Custom site · PHP ${env.phpVersion}`
+                        : "Custom site"
+                      : env.wpVersion
+                        ? `WordPress ${env.wpVersion} · PHP ${env.phpVersion ?? "?"} · WP-CLI ${env.wpCliVersion ?? "?"}`
+                        : "—"}
                   </dd>
                   <dt className="text-muted-foreground">PHP support</dt>
                   <dd>
@@ -240,49 +279,53 @@ export default async function SiteOverviewPage({
                       "—"
                     )}
                   </dd>
-                  <dt className="text-muted-foreground">Active theme</dt>
-                  <dd>{inv?.activeTheme ?? "—"}</dd>
-                  <dt className="text-muted-foreground">Plugins</dt>
-                  <dd className="flex flex-wrap items-center gap-1.5">
-                    {inv ? (
-                      <>
-                        <Link
-                          href={`/sites/${site.id}/plugins${env.kind === "STAGING" ? "?env=staging" : ""}`}
-                          className="text-link hover:underline"
-                        >
-                          {inv.plugins} installed
-                        </Link>
-                        {updateCount(inv) > 0 && (
-                          <Badge tone="warning">
-                            {updateCount(inv)} update
-                            {updateCount(inv) === 1 ? "" : "s"} available
-                          </Badge>
+                  {site.platform !== "CUSTOM" && (
+                    <>
+                      <dt className="text-muted-foreground">Active theme</dt>
+                      <dd>{inv?.activeTheme ?? "—"}</dd>
+                      <dt className="text-muted-foreground">Plugins</dt>
+                      <dd className="flex flex-wrap items-center gap-1.5">
+                        {inv ? (
+                          <>
+                            <Link
+                              href={`/sites/${site.id}/plugins${env.kind === "STAGING" ? "?env=staging" : ""}`}
+                              className="text-link hover:underline"
+                            >
+                              {inv.plugins} installed
+                            </Link>
+                            {updateCount(inv) > 0 && (
+                              <Badge tone="warning">
+                                {updateCount(inv)} update
+                                {updateCount(inv) === 1 ? "" : "s"} available
+                              </Badge>
+                            )}
+                          </>
+                        ) : (
+                          "—"
                         )}
-                      </>
-                    ) : (
-                      "—"
-                    )}
-                  </dd>
-                  <dt className="text-muted-foreground">Maintenance</dt>
-                  <dd>
-                    {inv?.maintenance === true ? (
-                      <Badge tone="warning">On: visitors see the maintenance page</Badge>
-                    ) : inv?.maintenance === false ? (
-                      "Off"
-                    ) : (
-                      "—"
-                    )}
-                  </dd>
-                  <dt className="text-muted-foreground">Inventory</dt>
-                  <dd>
-                    {inv ? (
-                      <span title={formatUtc(inv.refreshedAt)}>
-                        Read {timeAgo(inv.refreshedAt)}
-                      </span>
-                    ) : (
-                      "Not read yet"
-                    )}
-                  </dd>
+                      </dd>
+                      <dt className="text-muted-foreground">Maintenance</dt>
+                      <dd>
+                        {inv?.maintenance === true ? (
+                          <Badge tone="warning">On: visitors see the maintenance page</Badge>
+                        ) : inv?.maintenance === false ? (
+                          "Off"
+                        ) : (
+                          "—"
+                        )}
+                      </dd>
+                      <dt className="text-muted-foreground">Inventory</dt>
+                      <dd>
+                        {inv ? (
+                          <span title={formatUtc(inv.refreshedAt)}>
+                            Read {timeAgo(inv.refreshedAt)}
+                          </span>
+                        ) : (
+                          "Not read yet"
+                        )}
+                      </dd>
+                    </>
+                  )}
                 </dl>
                 {inv?.safeMode && (
                   <Notice tone="error">
@@ -302,26 +345,38 @@ export default async function SiteOverviewPage({
                     Last test: {env.lastTestError}
                   </p>
                 )}
-                <div className="flex flex-wrap items-start gap-3">
+                {site.platform === "CUSTOM" && (
+                  <Notice>
+                    Custom site. Test connection checks SSH only. Plugins, inventory and WordPress
+                    updates are not used.
+                  </Notice>
+                )}
+                <div className="grid grid-cols-1 items-start gap-2 min-[420px]:grid-cols-2 [&>*]:min-w-0 [&_button]:w-full">
                   {manage && !site.archived && <TestConnection siteId={site.id} kind={env.kind} />}
-                  {refresh && !blocked && <RefreshInventory siteId={site.id} env={env} />}
-                  {refresh && !blocked && <CheckInventoryUpdates siteId={site.id} env={env} />}
+                  {site.platform !== "CUSTOM" && refresh && !blocked && (
+                    <RefreshInventory siteId={site.id} env={env} />
+                  )}
+                  {site.platform !== "CUSTOM" && refresh && !blocked && (
+                    <CheckInventoryUpdates siteId={site.id} env={env} />
+                  )}
                   {refresh && !blocked && <RunHealthCheck siteId={site.id} kind={env.kind} />}
                 </div>
                 {manage && env.hostKey && (
-                  <ActionForm
-                    action={resetHostKeyAction}
-                    submitLabel="Reset pinned host key"
-                    variant="destructive"
-                    confirm={{
-                      title: "Ask to reset the pinned host key?",
-                      description:
-                        "Only do this when the host confirms the server changed. Another Admin must approve; then the next Test connection pins whatever key the server presents.",
-                    }}
-                  >
-                    {hidden}
-                    <input type="hidden" name="kind" value={env.kind} />
-                  </ActionForm>
+                  <div className="border-t pt-4 [&_button]:w-full min-[420px]:[&_button]:w-auto">
+                    <ActionForm
+                      action={resetHostKeyAction}
+                      submitLabel="Reset pinned host key"
+                      variant="destructive"
+                      confirm={{
+                        title: "Ask to reset the pinned host key?",
+                        description:
+                          "Only do this when the host confirms the server changed. Another Admin must approve; then the next Test connection pins whatever key the server presents.",
+                      }}
+                    >
+                      {hidden}
+                      <input type="hidden" name="kind" value={env.kind} />
+                    </ActionForm>
+                  </div>
                 )}
               </CardContent>
             </Card>

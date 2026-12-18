@@ -1,6 +1,6 @@
 // Spec screen 5, Deployments tab: this site's rollout history (step 10). Each row shows how the
 // rollout went on this site's own environments and links to the full live view.
-import { can, DeploymentList } from "@ulixops/shared";
+import { DeploymentList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { STATUS_TONE, TARGET_TONE } from "@/app/(app)/deployments/status";
@@ -19,11 +19,14 @@ export const metadata: Metadata = { title: "Site deployments · UlixOps" };
 
 export default async function SiteDeploymentsPage({ params }: { params: Promise<{ id: string }> }) {
   const { user } = await requireSession();
-  if (!can(user.role, "deployments.view")) return <NoAccess role={user.role} what="deployments" />;
+  if (!canUser(user, "deployments.view")) return <NoAccess role={user.role} what="deployments" />;
   const site = await loadSite((await params).id);
+  if (site.platform === "CUSTOM") {
+    return <Notice>Plugin deployments are for WordPress sites. This site is custom.</Notice>;
+  }
   const res = await apiGet(`/deployments?siteId=${site.id}`, DeploymentList, await apiAuth());
   const canStart =
-    !site.archived && (can(user.role, "deploy.single") || can(user.role, "deploy.bulk.request"));
+    !site.archived && (canUser(user, "deploy.single") || canUser(user, "deploy.bulk.request"));
 
   return (
     <Card>

@@ -3,6 +3,8 @@
 import {
   compareVersions,
   CreatePluginVersionRequest,
+  DeletePluginsRequest,
+  DeletePluginVersionsRequest,
   type InstallStatus,
   MAX_PLUGIN_ZIP_BYTES,
   PLUGIN_UPLOAD_TTL_MS,
@@ -11,6 +13,7 @@ import {
   type PluginUploadResult,
   slug as Slug,
   type SitePluginRow,
+  version as Version,
 } from "@ulixops/shared";
 import express, { type Request, Router } from "express";
 import { z } from "zod";
@@ -47,14 +50,26 @@ export function pluginsRouter(deps: PluginsDeps): Router {
   const router = Router();
   const canView = authorize("plugins.view", deps);
   const canUpload = authorize("plugins.upload", deps);
+  const canDelete = authorize("plugins.delete", deps);
 
   const record = (req: Request, action: string, result: string, meta: Prisma.InputJsonObject) =>
     audit(db, { userId: sessionOf(req).user.id, action, result, ip: clientIpOf(req), meta }, now());
 
+  /** Drop version ZIPs that no PluginVersion row still points at (content-addressed, A188). */
+  async function dropUnreferencedZips(storageKeys: string[]) {
+    for (const storageKey of [...new Set(storageKeys)]) {
+      const still = await db.pluginVersion.count({ where: { storageKey } });
+      if (still === 0) await store.removeVersion(storageKey).catch(() => undefined);
+    }
+  }
+
   /** Every environment of every active site, with where it stands for each plugin slug. */
-  async function installs(plugins: WithVersions[]): Promise<Map<string, SitePluginRow[]>> {
+  async function installs(
+    orgId: string,
+    plugins: WithVersions[],
+  ): Promise<Map<string, SitePluginRow[]>> {
     const sites = await db.site.findMany({
-      where: { archived: false },
+      where: { archived: false, orgId },
       orderBy: { name: "asc" },
       include: { environments: { orderBy: { kind: "asc" }, include: { inventory: true } } },
     });
@@ -116,25 +131,71 @@ export function pluginsRouter(deps: PluginsDeps): Router {
     };
   }
 
-  router.get("/", canView, async (_req, res) => {
+  router.get("/", canView, async (req, res) => {
+    const { orgId } = sessionOf(req).user;
     const plugins = await db.plugin.findMany({
+      where: { orgId },
       include: { versions: true },
       orderBy: { name: "asc" },
     });
-    const rows = await installs(plugins);
+    const rows = await installs(orgId, plugins);
     res.json({ plugins: plugins.map((p) => summary(p, rows.get(p.slug) ?? [])) });
+  });
+
+  /** Super Admin: delete whole registry plugins (versions + ZIPs + their deployments) (A188). */
+  router.post("/delete", canDelete, async (req, res) => {
+    const body = DeletePluginsRequest.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ error: "bad_request" });
+      return;
+    }
+    const slugs = [...new Set(body.data.slugs)];
+    const plugins = await db.plugin.findMany({
+      where: { orgId: sessionOf(req).user.orgId, slug: { in: slugs } },
+      include: { versions: { select: { id: true, storageKey: true, version: true } } },
+    });
+    const versionIds = plugins.flatMap((p) => p.versions.map((v) => v.id));
+    const storageKeys = plugins.flatMap((p) => p.versions.map((v) => v.storageKey));
+    let deletedDeployments = 0;
+    await db.$transaction(async (tx) => {
+      if (versionIds.length > 0) {
+        const gone = await tx.deployment.deleteMany({
+          where: { pluginVersionId: { in: versionIds } },
+        });
+        deletedDeployments = gone.count;
+        await tx.pluginVersion.deleteMany({ where: { id: { in: versionIds } } });
+      }
+      if (plugins.length > 0)
+        await tx.plugin.deleteMany({ where: { id: { in: plugins.map((p) => p.id) } } });
+    });
+    await dropUnreferencedZips(storageKeys);
+    await record(req, "plugins.registry.delete", "success", {
+      slugs: plugins.map((p) => p.slug),
+      deletedPlugins: plugins.length,
+      deletedVersions: versionIds.length,
+      deletedDeployments,
+    });
+    res.json({
+      deletedPlugins: plugins.length,
+      deletedVersions: versionIds.length,
+      deletedDeployments,
+    });
   });
 
   router.get("/:slug", canView, async (req, res) => {
     const slug = Slug.safeParse(req.params.slug);
+    const { orgId } = sessionOf(req).user;
     const plugin = slug.success
-      ? await db.plugin.findUnique({ where: { slug: slug.data }, include: { versions: true } })
+      ? await db.plugin.findUnique({
+          where: { orgId_slug: { orgId, slug: slug.data } },
+          include: { versions: true },
+        })
       : null;
     if (!plugin) {
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const rows = (await installs([plugin])).get(plugin.slug) ?? [];
+    const rows = (await installs(orgId, [plugin])).get(plugin.slug) ?? [];
     const uploaders = [
       ...new Set(plugin.versions.flatMap((v) => (v.uploadedById ? [v.uploadedById] : []))),
     ];
@@ -191,7 +252,10 @@ export function pluginsRouter(deps: PluginsDeps): Router {
       const body: Buffer = req.body;
       const { zip, ...check } = checkPluginZip(body, filename.data);
       const existing = check.slug
-        ? await db.plugin.findUnique({ where: { slug: check.slug }, include: { versions: true } })
+        ? await db.plugin.findUnique({
+            where: { orgId_slug: { orgId: sessionOf(req).user.orgId, slug: check.slug } },
+            include: { versions: true },
+          })
         : null;
       const result: PluginUploadResult = {
         ...check,
@@ -256,7 +320,7 @@ export function pluginsRouter(deps: PluginsDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const userId = sessionOf(req).user.id;
+    const { id: userId, orgId } = sessionOf(req).user;
     const upload = await db.pluginUpload.findUnique({ where: { id: body.data.uploadId } });
     if (!upload || upload.uploadedById !== userId || upload.expiresAt <= now()) {
       res.status(410).json({ error: "upload_expired" });
@@ -278,8 +342,8 @@ export function pluginsRouter(deps: PluginsDeps): Router {
     try {
       await db.$transaction(async (tx) => {
         const plugin = await tx.plugin.upsert({
-          where: { slug: upload.slug },
-          create: { slug: upload.slug, name: upload.name },
+          where: { orgId_slug: { orgId, slug: upload.slug } },
+          create: { orgId, slug: upload.slug, name: upload.name },
           update: { name: upload.name },
         });
         await tx.pluginVersion.create({
@@ -318,6 +382,59 @@ export function pluginsRouter(deps: PluginsDeps): Router {
       dbChanging: body.data.dbChanging,
     });
     res.status(201).json({ slug: upload.slug, version: upload.version });
+  });
+
+  /** Super Admin: delete selected versions of one plugin (A188). */
+  router.post("/:slug/versions/delete", canDelete, async (req, res) => {
+    const parsedSlug = Slug.safeParse(req.params.slug);
+    const body = DeletePluginVersionsRequest.safeParse(req.body);
+    if (!parsedSlug.success || !body.success) {
+      res.status(400).json({ error: "bad_request" });
+      return;
+    }
+    const versions = [...new Set(body.data.versions)].filter((v) => Version.safeParse(v).success);
+    if (versions.length === 0) {
+      res.status(400).json({ error: "bad_request" });
+      return;
+    }
+    const plugin = await db.plugin.findUnique({
+      where: { orgId_slug: { orgId: sessionOf(req).user.orgId, slug: parsedSlug.data } },
+      include: { versions: true },
+    });
+    if (!plugin) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const toRemove = plugin.versions.filter((v) => versions.includes(v.version));
+    if (toRemove.length === 0) {
+      res.json({ deletedVersions: 0, deletedDeployments: 0, pluginRemoved: false });
+      return;
+    }
+    const versionIds = toRemove.map((v) => v.id);
+    const storageKeys = toRemove.map((v) => v.storageKey);
+    const remaining = plugin.versions.length - toRemove.length;
+    let deletedDeployments = 0;
+    await db.$transaction(async (tx) => {
+      const gone = await tx.deployment.deleteMany({
+        where: { pluginVersionId: { in: versionIds } },
+      });
+      deletedDeployments = gone.count;
+      await tx.pluginVersion.deleteMany({ where: { id: { in: versionIds } } });
+      if (remaining === 0) await tx.plugin.delete({ where: { id: plugin.id } });
+    });
+    await dropUnreferencedZips(storageKeys);
+    await record(req, "plugins.version.delete", "success", {
+      slug: plugin.slug,
+      versions: toRemove.map((v) => v.version),
+      deletedVersions: toRemove.length,
+      deletedDeployments,
+      pluginRemoved: remaining === 0,
+    });
+    res.json({
+      deletedVersions: toRemove.length,
+      deletedDeployments,
+      pluginRemoved: remaining === 0,
+    });
   });
 
   return router;

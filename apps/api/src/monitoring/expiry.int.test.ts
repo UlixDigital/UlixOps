@@ -319,7 +319,7 @@ describe.runIf(TEST_DATABASE_URL)("SSL and domain expiry (Postgres)", () => {
     };
     await runAll();
     const shopRow = await db.domainRegistration.findUniqueOrThrow({
-      where: { domain: "shop.com" },
+      where: { orgId_domain: { orgId: "org_ulix_digital", domain: "shop.com" } },
     });
     expect(shopRow).toMatchObject({ status: "found", error: "The registry answered HTTP 503." });
     expect(shopRow.expiresAt?.toISOString()).toBe(inDays(10));

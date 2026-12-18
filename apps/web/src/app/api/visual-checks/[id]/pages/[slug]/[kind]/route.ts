@@ -15,7 +15,7 @@ export async function GET(
   if (
     !/^[a-z0-9]{1,64}$/i.test(id) ||
     !/^[A-Za-z0-9._-]{1,80}$/.test(slug) ||
-    !["before", "after", "diff"].includes(kind)
+    !/^(?:before|after|diff)(?:-mobile)?$/.test(kind)
   ) {
     return new NextResponse(null, { status: 404 });
   }

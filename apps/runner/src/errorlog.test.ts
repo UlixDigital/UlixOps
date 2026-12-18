@@ -10,6 +10,7 @@ const target: SshTarget = {
   user: "shop",
   wpPath: "/sites/shop/",
   credentialRef: "SHOP_KEY",
+  vaultScope: "platform",
   hostKey: null,
 };
 const SECRET =

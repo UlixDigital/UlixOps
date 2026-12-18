@@ -50,7 +50,6 @@ export function CoreCard({
             action={updateCoreAction}
             submitLabel={`Update to ${coreUpdateVersion}`}
             pendingLabel="Updating WordPress…"
-            expectedMs={180_000}
             confirm={{
               title: `Update WordPress to ${coreUpdateVersion} on ${where}?`,
               description: `${major ? "This is a major release: check that your plugins and theme support it. " : ""}UlixOps updates WordPress ${wpVersion} → ${coreUpdateVersion}, runs the database upgrade and a health check. If the health check fails, it re-installs ${wpVersion} and checks again. Database changes from a major upgrade are not undone.`,

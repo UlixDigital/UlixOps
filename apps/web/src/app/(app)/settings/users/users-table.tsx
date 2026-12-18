@@ -2,6 +2,7 @@
 import type { UserSummary } from "@ulixops/shared";
 import type { ColumnDef } from "@tanstack/react-table";
 import Link from "next/link";
+import { Avatar } from "@/components/avatar";
 import { DataTable } from "@/components/data-table";
 import { ROLE_LABELS, timeAgo } from "@/lib/format";
 import { statusOf } from "@/lib/user-status";
@@ -13,21 +14,29 @@ const columns: ColumnDef<UserSummary>[] = [
     header: "Person",
     accessorFn: (u) => `${u.name ?? ""} ${u.email}`,
     cell: ({ row }) => (
-      <Link href={`/settings/users/${row.original.id}`} className="group grid">
-        <span className="font-medium group-hover:underline">
-          {row.original.name ?? row.original.email}
+      <Link href={`/settings/users/${row.original.id}`} className="group flex items-center gap-3">
+        <Avatar
+          userId={row.original.id}
+          name={row.original.name}
+          email={row.original.email}
+          version={row.original.avatarVersion}
+          size="sm"
+        />
+        <span className="grid">
+          <span className="font-medium group-hover:underline">
+            {row.original.name ?? row.original.email}
+          </span>
+          {row.original.name && (
+            <span className="text-xs text-muted-foreground">{row.original.email}</span>
+          )}
         </span>
-        {row.original.name && (
-          <span className="text-xs text-muted-foreground">{row.original.email}</span>
-        )}
       </Link>
     ),
   },
   {
     id: "role",
     header: "Role",
-    accessorFn: (u) =>
-      u.viewTag ? `${ROLE_LABELS[u.role]} (${u.viewTag})` : ROLE_LABELS[u.role],
+    accessorFn: (u) => (u.viewTag ? `${ROLE_LABELS[u.role]} (${u.viewTag})` : ROLE_LABELS[u.role]),
   },
   {
     id: "status",

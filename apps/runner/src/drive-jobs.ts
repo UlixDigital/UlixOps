@@ -18,14 +18,23 @@ import type { SealKeys } from "./sealed";
 import { type Vault, VaultError } from "./vault";
 
 export interface DriveJobDeps {
+  /** The caller's own vault: Ulix Digital's, or one company's (A226). */
   vault: Vault;
+  /**
+   * Ulix's vault. Every company signs in through Ulix's Google OAuth app (client ID and secret
+   * live here), but its refresh token and backup key live only in its own vault.
+   */
+  platformVault?: Vault;
   seal?: SealKeys;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
 
 /** Sign-ins in progress: state → PKCE verifier. Ten minutes to finish on Google's page. */
-const pending = new Map<string, { verifier: string; redirectUri: string; expiresAt: number }>();
+const pending = new Map<
+  string,
+  { verifier: string; redirectUri: string; expiresAt: number; scope: string }
+>();
 const SIGN_IN_MS = 10 * 60_000;
 
 async function read(vault: Vault, name: string): Promise<string | null> {
@@ -47,10 +56,12 @@ async function store(vault: Vault, name: string, value: string): Promise<void> {
 }
 
 export async function driveStatus(deps: DriveJobDeps): Promise<DriveStatusResult> {
+  const clientVault = deps.platformVault ?? deps.vault;
   const names = new Set((await deps.vault.list()).map((c) => c.name));
+  const clientNames = new Set((await clientVault.list()).map((c) => c.name));
   const setup = {
-    clientId: names.has(DRIVE_CLIENT_ID_REF),
-    clientSecret: names.has(DRIVE_CLIENT_SECRET_REF),
+    clientId: clientNames.has(DRIVE_CLIENT_ID_REF),
+    clientSecret: clientNames.has(DRIVE_CLIENT_SECRET_REF),
     key: names.has(BACKUP_KEY_REF),
   };
   const base = { setup, connected: false, email: null, limit: null, usage: null };
@@ -59,8 +70,8 @@ export async function driveStatus(deps: DriveJobDeps): Promise<DriveStatusResult
   if (!names.has(DRIVE_REFRESH_TOKEN_REF))
     return { ...base, error: "Not connected yet: click Sign in with Google." };
   const [clientId, clientSecret, refreshToken] = await Promise.all([
-    read(deps.vault, DRIVE_CLIENT_ID_REF),
-    read(deps.vault, DRIVE_CLIENT_SECRET_REF),
+    read(clientVault, DRIVE_CLIENT_ID_REF),
+    read(clientVault, DRIVE_CLIENT_SECRET_REF),
     read(deps.vault, DRIVE_REFRESH_TOKEN_REF),
   ]);
   if (!clientId || !clientSecret || !refreshToken)
@@ -92,8 +103,9 @@ export async function driveStatus(deps: DriveJobDeps): Promise<DriveStatusResult
 export async function driveAuthStart(
   redirectUri: string,
   deps: DriveJobDeps,
+  scope = "platform",
 ): Promise<DriveAuthStart> {
-  const clientId = await read(deps.vault, DRIVE_CLIENT_ID_REF);
+  const clientId = await read(deps.platformVault ?? deps.vault, DRIVE_CLIENT_ID_REF);
   if (!clientId)
     throw new Error("Add the Google Drive client ID in Settings → Google Drive first.");
   const now = (deps.now ?? Date.now)();
@@ -101,17 +113,19 @@ export async function driveAuthStart(
   const state = randomBytes(16).toString("hex");
   const verifier = randomBytes(48).toString("base64url");
   const codeChallenge = createHash("sha256").update(verifier).digest("base64url");
-  pending.set(state, { verifier, redirectUri, expiresAt: now + SIGN_IN_MS });
+  pending.set(state, { verifier, redirectUri, expiresAt: now + SIGN_IN_MS, scope });
   return { authUrl: buildAuthUrl({ clientId, redirectUri, state, codeChallenge }), state };
 }
 
 export async function driveAuthFinish(
   job: { state: string; keyId: string; ciphertext: string },
   deps: DriveJobDeps,
+  scope = "platform",
 ): Promise<DriveAuthFinish> {
   const entry = pending.get(job.state);
   pending.delete(job.state);
-  if (!entry || entry.expiresAt < (deps.now ?? Date.now)())
+  // A sign-in started for one company can only be finished by that company (A226).
+  if (!entry || entry.scope !== scope || entry.expiresAt < (deps.now ?? Date.now)())
     return {
       status: "unknown",
       email: null,
@@ -131,9 +145,10 @@ export async function driveAuthFinish(
   }
   if (!GoogleAuthCode.safeParse(code).success)
     return { status: "failed", email: null, detail: "Google's reply wasn't a sign-in code." };
+  const clientVault = deps.platformVault ?? deps.vault;
   const [clientId, clientSecret] = await Promise.all([
-    read(deps.vault, DRIVE_CLIENT_ID_REF),
-    read(deps.vault, DRIVE_CLIENT_SECRET_REF),
+    read(clientVault, DRIVE_CLIENT_ID_REF),
+    read(clientVault, DRIVE_CLIENT_SECRET_REF),
   ]);
   if (!clientId || !clientSecret)
     return { status: "failed", email: null, detail: "The client ID or secret is missing." };
@@ -143,6 +158,10 @@ export async function driveAuthFinish(
       deps.fetchImpl,
     );
     await store(deps.vault, DRIVE_REFRESH_TOKEN_REF, refreshToken);
+    // A company has no key to paste: the first sign-in makes one for its own snapshots. It lives
+    // only in that company's vault namespace and is never shown or reused elsewhere (A226).
+    if (scope !== "platform" && !(await read(deps.vault, BACKUP_KEY_REF)))
+      await store(deps.vault, BACKUP_KEY_REF, randomBytes(32).toString("hex"));
     const about = await new GoogleDrive({ clientId, clientSecret, refreshToken }, deps.fetchImpl)
       .about()
       .catch(() => ({ email: null }));
@@ -161,9 +180,10 @@ export async function driveDelete(
   fileIds: string[],
   deps: DriveJobDeps,
 ): Promise<DriveDeleteResult> {
+  const clientVault = deps.platformVault ?? deps.vault;
   const [clientId, clientSecret, refreshToken] = await Promise.all([
-    read(deps.vault, DRIVE_CLIENT_ID_REF),
-    read(deps.vault, DRIVE_CLIENT_SECRET_REF),
+    read(clientVault, DRIVE_CLIENT_ID_REF),
+    read(clientVault, DRIVE_CLIENT_SECRET_REF),
     read(deps.vault, DRIVE_REFRESH_TOKEN_REF),
   ]);
   if (!clientId || !clientSecret || !refreshToken) return { deleted: [], failed: fileIds };

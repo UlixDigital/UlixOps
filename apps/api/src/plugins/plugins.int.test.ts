@@ -6,7 +6,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData, TEST_DATABASE_URL, userWithSession } from "../../test/db";
+import {
+  asAppRole,
+  resetData,
+  TEST_DATABASE_URL,
+  userWithSession,
+  PLATFORM_ORG_ID,
+} from "../../test/db";
 import { finderZip, makeZip, pluginZip } from "../../test/zip";
 import { createApp } from "../app";
 import { LoginGuard, MemoryCounter } from "../auth/limits";
@@ -47,7 +53,7 @@ describe.runIf(TEST_DATABASE_URL)("plugin registry (Postgres)", () => {
           .send(zip),
     };
   };
-  const make = (role: "ADMIN" | "DEVELOPER" | "VIEWER", email?: string) =>
+  const make = (role: "SUPER_ADMIN" | "ADMIN" | "DEVELOPER" | "VIEWER", email?: string) =>
     userWithSession(db, role, { sessionSecret: SECRET, now: NOW, ...(email ? { email } : {}) });
   const files = async (sub: string) => {
     try {
@@ -298,6 +304,7 @@ describe.runIf(TEST_DATABASE_URL)("plugin registry (Postgres)", () => {
     ) => {
       const created = await db.site.create({
         data: {
+          orgId: PLATFORM_ORG_ID,
           name,
           url: `https://${name.toLowerCase()}.example.test`,
           host: "WPENGINE",
@@ -404,5 +411,82 @@ describe.runIf(TEST_DATABASE_URL)("plugin registry (Postgres)", () => {
       ["Delta", "PRODUCTION", "not_installed", null, false],
       ["Echo", "PRODUCTION", "unknown", null, false],
     ]);
+  });
+
+  it("lets only a Super Admin delete registry plugins and versions, keeping shared ZIPs (A188)", async () => {
+    const admin = await make("ADMIN");
+    const superAdmin = await make("SUPER_ADMIN");
+    const first = await publish(admin.token, pluginZip({ version: "1.2.0" }));
+    await publish(admin.token, pluginZip({ version: "1.3.0" }));
+    // Second plugin pointing at the same content-addressed ZIP as 1.2.0.
+    const sharedZip = readFileSync(path.join(dir, "versions", `${first.sha256}.zip`));
+    const { storageKey } = await new PluginStore(dir).saveVersion(sharedZip);
+    const other = await db.plugin.create({
+      data: {
+        orgId: PLATFORM_ORG_ID,
+        slug: "ulix-shared",
+        name: "Ulix Shared",
+        versions: {
+          create: {
+            version: "9.9.9",
+            sha256: first.sha256,
+            storageKey,
+            sizeBytes: sharedZip.length,
+            changelog: "Shared blob",
+            dbChanging: false,
+            uploadedById: admin.user.id,
+            createdAt: NOW,
+          },
+        },
+      },
+      include: { versions: true },
+    });
+    expect(other.versions[0]?.storageKey).toBe(`versions/${first.sha256}.zip`);
+
+    const version = await db.pluginVersion.findFirstOrThrow({
+      where: { plugin: { slug: "ulix-forms" }, version: "1.2.0" },
+    });
+    await db.deployment.create({
+      data: {
+        orgId: PLATFORM_ORG_ID,
+        pluginVersionId: version.id,
+        requestedById: admin.user.id,
+        status: "SUCCEEDED",
+        createdAt: NOW,
+        startedAt: NOW,
+        finishedAt: NOW,
+      },
+    });
+
+    await as(admin.token)
+      .post("/plugins/delete", { slugs: ["ulix-forms"] })
+      .expect(403);
+
+    const oneVersion = await as(superAdmin.token)
+      .post("/plugins/ulix-forms/versions/delete", { versions: ["1.2.0"] })
+      .expect(200);
+    expect(oneVersion.body).toMatchObject({
+      deletedVersions: 1,
+      deletedDeployments: 1,
+      pluginRemoved: false,
+    });
+    expect(await db.deployment.count()).toBe(0);
+    expect(existsSync(path.join(dir, "versions", `${first.sha256}.zip`))).toBe(true);
+
+    const rest = await as(superAdmin.token)
+      .post("/plugins/delete", { slugs: ["ulix-forms", "ulix-shared"] })
+      .expect(200);
+    expect(rest.body.deletedPlugins).toBe(2);
+    expect(rest.body.deletedVersions).toBeGreaterThanOrEqual(2);
+    expect(await db.plugin.count({ where: { slug: { in: ["ulix-forms", "ulix-shared"] } } })).toBe(
+      0,
+    );
+    expect(existsSync(path.join(dir, "versions", `${first.sha256}.zip`))).toBe(false);
+
+    const audit = await db.auditLog.findFirstOrThrow({
+      where: { action: "plugins.registry.delete" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(audit.result).toBe("success");
   });
 });

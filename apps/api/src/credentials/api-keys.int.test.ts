@@ -77,6 +77,7 @@ describe.runIf(TEST_DATABASE_URL)("integration API keys (Postgres)", () => {
     return {
       get: (path: string) => set(request(app).get(path)),
       post: (path: string, body: object = {}) => set(request(app).post(path)).send(body),
+      delete: (path: string) => set(request(app).delete(path)),
       put: (path: string, body: object) => set(request(app).put(path)).send(body),
     };
   };
@@ -185,6 +186,48 @@ describe.runIf(TEST_DATABASE_URL)("integration API keys (Postgres)", () => {
     expect(stored).toBeNull();
     // An expired approval doesn't block a new request.
     await as(a.token).post(`${PATH}/request`).expect(201);
+  });
+
+  it("lets the requester cancel an open request, and a Super Admin cancel anyone's", async () => {
+    const a = await admin("a@example.test");
+    const b = await admin("b@example.test");
+    const root = await userWithSession(db, "SUPER_ADMIN", {
+      sessionSecret: SECRET,
+      now: NOW,
+      email: "root@example.test",
+    });
+
+    // Nothing open: nothing to cancel.
+    await as(a.token).delete(`${PATH}/request`).expect(404);
+
+    // Pending: only its requester (or a Super Admin) may cancel; it leaves the Approvals queue.
+    const first = await as(a.token).post(`${PATH}/request`).expect(201);
+    expect((await as(b.token).get(PATH).expect(200)).body.request.canCancel).toBe(false);
+    await as(b.token).delete(`${PATH}/request`).expect(403);
+    await as(a.token).delete(`${PATH}/request`).expect(200);
+    expect((await as(a.token).get(PATH).expect(200)).body.request).toBeNull();
+    await as(b.token).post(`/approvals/${first.body.id}/approve`, {}).expect(409);
+
+    // Approved but unused: canceling makes it unusable and frees the key for a new request.
+    const { id } = await (async () => {
+      const created = await as(a.token).post(`${PATH}/request`).expect(201);
+      await as(b.token).post(`/approvals/${created.body.id}/approve`, {}).expect(200);
+      return { id: created.body.id as string };
+    })();
+    await as(b.token).post(`${PATH}/request`).expect(409);
+    expect((await as(root.token).get(PATH).expect(200)).body.request.canCancel).toBe(true);
+    await as(root.token).delete(`${PATH}/request`).expect(200);
+    await as(a.token).put(PATH, { approvalId: id, value: KEY }).expect(409);
+    expect(stored).toBeNull();
+    await as(b.token).post(`${PATH}/request`).expect(201);
+
+    const actions = (await db.auditLog.findMany()).map((r) => `${r.action}:${r.result}`);
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        "credential.apikey.cancel:success",
+        "credential.apikey.cancel:denied",
+      ]),
+    );
   });
 
   it("refuses a rejected request and other approval kinds", async () => {

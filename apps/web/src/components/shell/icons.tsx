@@ -3,6 +3,7 @@ import {
   Archive,
   BarChart3,
   Bell,
+  Building2,
   ClipboardCheck,
   ClipboardList,
   Globe,
@@ -32,4 +33,5 @@ export const NAV_ICONS: Record<NavIcon, LucideIcon> = {
   monitoring: Activity,
   reports: BarChart3,
   followup: ClipboardList,
+  companies: Building2,
 };

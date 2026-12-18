@@ -89,7 +89,7 @@ export function SitesPageClient({
   };
   const chip = (active: boolean) =>
     cn(
-      "rounded-md border px-2 py-1 text-xs transition-colors duration-150",
+      "rounded-md border px-3 py-1.5 text-sm transition-colors duration-150",
       active
         ? "border-primary bg-primary/10 font-medium"
         : "text-muted-foreground hover:text-foreground",
@@ -146,7 +146,7 @@ export function SitesPageClient({
       ) : (
         <>
           <nav aria-label="Filters" className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">Host</span>
+            <span className="text-sm text-muted-foreground">Host</span>
             <Link href={filterLink({ host: "" })} className={chip(!host)}>
               All
             </Link>
@@ -155,7 +155,7 @@ export function SitesPageClient({
                 {HOST_LABELS[h]}
               </Link>
             ))}
-            {tags.length > 0 && <span className="ml-2 text-xs text-muted-foreground">Tag</span>}
+            {tags.length > 0 && <span className="ml-2 text-sm text-muted-foreground">Tag</span>}
             {tags.length > 0 && (
               <Link href={filterLink({ tag: "" })} className={chip(!tag)}>
                 All

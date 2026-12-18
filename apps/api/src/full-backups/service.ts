@@ -16,6 +16,7 @@ import { emailsOf } from "../malware/service";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
 import { runHealth } from "../snapshots/bulk-update-run";
+import { sshTargetOf } from "../sites/ssh-target";
 
 export const SCHEDULE_KEY = "backup.schedule";
 export const DRIVE_KEY = "backup.drive";
@@ -114,7 +115,8 @@ export function backupWhere(schedule: BackupSchedule): Prisma.SiteEnvironmentWhe
   return {
     backupAutoEnabled: true,
     hostKey: { not: null },
-    site: { archived: false },
+    // Drive backups are Ulix Digital's own (A199): a company's data never goes to our Drive (A225).
+    site: { archived: false, org: { isPlatform: true } },
     kind: schedule.includeStaging ? { in: ["PRODUCTION", "STAGING"] } : "PRODUCTION",
   };
 }
@@ -208,7 +210,10 @@ export async function nextDueBackupEnv(db: Db, at: Date, schedule: BackupSchedul
           purpose: "WEEKLY",
           OR: [
             { status: { in: ["QUEUED", "RUNNING"] } },
-            { status: { in: ["READY", "FAILED", "SKIPPED", "REMOVED"] }, queuedAt: { gte: since } },
+            {
+              status: { in: ["READY", "FAILED", "SKIPPED", "REMOVED", "CANCELLED"] },
+              queuedAt: { gte: since },
+            },
           ],
         },
       },
@@ -414,14 +419,7 @@ async function runBackup(
       {
         type: "site.backup",
         backupId,
-        target: {
-          host: env.sshHost,
-          port: env.sshPort,
-          user: env.sshUser,
-          wpPath: env.wpPath,
-          credentialRef: env.credentialRef,
-          hostKey: env.hostKey,
-        },
+        target: sshTargetOf(env),
         folderKey: env.id,
         folderName: label.slice(0, 120),
         fileStem: `${backupSlug(env.site.name)}-${env.kind.toLowerCase()}`,
@@ -525,11 +523,12 @@ async function runBackup(
 export async function cancelFullBackup(
   deps: BackupDeps,
   backupId: string,
+  scope: Prisma.SiteWhereInput,
   actor: { userId: string; ip: string | null },
 ): Promise<{ ok: true } | { ok: false; error: "not_found" | "backup_finished" }> {
   const { db, now } = deps;
-  const row = await db.fullBackup.findUnique({
-    where: { id: backupId },
+  const row = await db.fullBackup.findFirst({
+    where: { id: backupId, environment: { site: scope } },
     include: { environment: { select: { kind: true, siteId: true } } },
   });
   // A safety copy belongs to its restore (A152): it can't be stopped on its own.

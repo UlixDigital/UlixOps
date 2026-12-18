@@ -15,24 +15,34 @@ const TABS = [
   { name: "Visual checks", path: "/visual" },
   { name: "Files", path: "/files" },
   { name: "Logs", path: "/logs" },
+  { name: "Cloudflare", path: "/cloudflare" },
 ] as const;
 
 /** Read-only Client Viewer tabs (A178). */
 const CLIENT_PATHS = new Set(["", "/security", "/monitoring", "/logs"]);
 
-const LATER_TABS = [{ name: "DNS", when: "Phase 3" }];
+/** WordPress-only sections (A193). Custom sites keep SSH, files, health, and monitoring. */
+const WORDPRESS_PATHS = new Set(["/plugins", "/deployments", "/snapshots", "/emergency"]);
+
+const LATER_TABS: { name: string; when: string }[] = [];
 
 export function SiteTabs({
   siteId,
   clientViewer = false,
+  custom = false,
 }: {
   siteId: string;
   clientViewer?: boolean;
+  custom?: boolean;
 }) {
   const pathname = usePathname();
   const env = useSearchParams().get("env") === "staging" ? "?env=staging" : "";
   const base = `/sites/${siteId}`;
-  const tabs = clientViewer ? TABS.filter((t) => CLIENT_PATHS.has(t.path)) : TABS;
+  const tabs = TABS.filter((t) => {
+    if (clientViewer && !CLIENT_PATHS.has(t.path)) return false;
+    if (custom && WORDPRESS_PATHS.has(t.path)) return false;
+    return true;
+  });
   return (
     <nav aria-label="Site sections" className="flex flex-wrap gap-1 border-b pb-2">
       {tabs.map((tab) => {

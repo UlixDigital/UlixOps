@@ -9,6 +9,9 @@ import { durationBetween } from "@/components/uptime-badge";
 import { formatUtc } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
+/** Outages longer than this are not listed (ongoing ones always are). */
+const MAX_LISTED_MINUTES = 25;
+
 export function IncidentsTable({
   rows,
   showSite = true,
@@ -88,10 +91,19 @@ export function IncidentsTable({
     ],
     [showSite],
   );
+  const listed = useMemo(
+    () =>
+      rows.filter(
+        (r) =>
+          !r.endedAt ||
+          Date.parse(r.endedAt) - Date.parse(r.startedAt) <= MAX_LISTED_MINUTES * 60_000,
+      ),
+    [rows],
+  );
   return (
     <DataTable
       columns={columns}
-      data={rows}
+      data={listed}
       searchLabel="Search incidents"
       emptyText="No downtime in the last 30 days."
       initialSorting={[{ id: "started", desc: true }]}

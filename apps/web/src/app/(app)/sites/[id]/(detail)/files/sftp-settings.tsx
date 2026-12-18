@@ -1,6 +1,13 @@
 "use client";
-// Collapsible dedicated SFTP settings for the Files tab (A180/A182).
-import type { FilesSftpConnection, FilesSftpConnectionView } from "@ulixops/shared";
+// FileZilla-style Files connection (A185). Standalone — never uses Overview SSH.
+import {
+  defaultPortForFilesProtocol,
+  type FilesLogonType,
+  type FilesProtocol,
+  type FilesSftpConnection,
+  type FilesSftpConnectionView,
+} from "@ulixops/shared";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,270 +16,317 @@ import { Notice } from "@/components/ui/notice";
 import { Select } from "@/components/ui/select";
 import { saveFilesSftpAction } from "./actions";
 
+const PROTOCOLS: { value: FilesProtocol; label: string }[] = [
+  { value: "sftp", label: "SFTP – SSH File Transfer Protocol" },
+  { value: "ftp", label: "FTP – File Transfer Protocol" },
+  { value: "ftps", label: "FTPS – FTP over explicit TLS" },
+];
+
+const LOGONS: {
+  value: FilesLogonType | "ask" | "interactive";
+  label: string;
+  disabled?: boolean;
+}[] = [
+  { value: "normal", label: "Normal" },
+  { value: "ask", label: "Ask for password (coming soon)", disabled: true },
+  { value: "interactive", label: "Interactive (coming soon)", disabled: true },
+  { value: "key", label: "Key file" },
+  { value: "anonymous", label: "Anonymous" },
+];
+
 export function FilesSftpSettings({
   siteId,
   kind,
   canWrite,
   initial,
   credentialNames,
-  defaults,
 }: {
   siteId: string;
   kind: "PRODUCTION" | "STAGING";
   canWrite: boolean;
   initial: FilesSftpConnectionView;
   credentialNames: string[];
-  /** Prefill from the site's SSH settings when enabling. */
-  defaults: { host: string; user: string; path: string; credentialRef: string };
 }) {
-  const [open, setOpen] = useState(false);
-  const [enabled, setEnabled] = useState(initial.enabled);
-  const [authKind, setAuthKind] = useState<"key" | "password">(initial.authKind ?? "password");
-  const [host, setHost] = useState(initial.host ?? suggestSftpHost(defaults.host));
-  const [port, setPort] = useState(String(initial.port ?? 2222));
+  const [protocol, setProtocol] = useState<FilesProtocol>(initial.protocol ?? "sftp");
+  const [logonType, setLogonType] = useState<FilesLogonType>(initial.logonType ?? "normal");
+  const [host, setHost] = useState(initial.host ?? "");
+  const [port, setPort] = useState(String(initial.port ?? defaultPortForFilesProtocol(protocol)));
   const [user, setUser] = useState(initial.user ?? "");
-  const [path, setPath] = useState(initial.path ?? defaults.path);
+  const [path, setPath] = useState(initial.path ?? "/");
   const [credentialRef, setCredentialRef] = useState(
-    initial.credentialRef ?? defaults.credentialRef,
+    initial.credentialRef ?? credentialNames[0] ?? "",
   );
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
   const [pending, start] = useTransition();
   const [current, setCurrent] = useState(initial);
+  // Collapse when already connected so the browser gets the viewport; expand to set up.
+  const [open, setOpen] = useState(!initial.enabled);
+
+  const onProtocolChange = (next: FilesProtocol) => {
+    setProtocol(next);
+    setPort(String(defaultPortForFilesProtocol(next)));
+    if (next !== "sftp" && logonType === "key") setLogonType("normal");
+  };
+
+  const onLogonChange = (next: FilesLogonType) => {
+    setLogonType(next);
+    if (next === "anonymous") setUser("anonymous");
+  };
 
   const save = () => {
     setError(null);
     setSaved(null);
     start(async () => {
-      if (!enabled) {
-        const res = await saveFilesSftpAction({ siteId, kind, connection: null });
-        if (!res.ok) {
-          setError("Could not clear SFTP settings.");
-          return;
-        }
-        setCurrent(res.data);
-        setPassword("");
-        setSaved("Using the site SSH connection again.");
-        return;
-      }
       const portNum = Number.parseInt(port, 10);
       const base = {
+        protocol,
         host: host.trim(),
-        port: Number.isFinite(portNum) ? portNum : 2222,
-        user: user.trim(),
-        path: path.trim(),
+        port: Number.isFinite(portNum) ? portNum : defaultPortForFilesProtocol(protocol),
+        user: logonType === "anonymous" ? "anonymous" : user.trim(),
+        path: path.trim() || "/",
       };
-      const connection: FilesSftpConnection =
-        authKind === "key"
-          ? { ...base, authKind: "key", credentialRef }
-          : {
-              ...base,
-              authKind: "password",
-              ...(password ? { password } : {}),
-            };
-      if (authKind === "password" && !password && !current.passwordSet) {
-        setError("Enter the SFTP password.");
-        return;
+      let connection: FilesSftpConnection;
+      if (logonType === "key") {
+        if (protocol !== "sftp") {
+          setError("Key file logon is only available for SFTP.");
+          return;
+        }
+        if (!credentialRef) {
+          setError("Choose a vault SSH key.");
+          return;
+        }
+        connection = { ...base, logonType: "key", credentialRef };
+      } else if (logonType === "anonymous") {
+        connection = { ...base, logonType: "anonymous", user: "anonymous" };
+      } else {
+        if (!password && !current.passwordSet) {
+          setError("Enter the password (Normal logon).");
+          return;
+        }
+        connection = {
+          ...base,
+          logonType: "normal",
+          ...(password ? { password } : {}),
+        };
       }
       const res = await saveFilesSftpAction({ siteId, kind, connection });
       if (!res.ok) {
-        setError("Could not save SFTP settings. Check host, user, path and password/key.");
+        setError("Could not save connection. Check host, port, user, path and password/key.");
         return;
       }
       setCurrent(res.data);
-      setEnabled(res.data.enabled);
-      setAuthKind(res.data.authKind);
+      setProtocol(res.data.protocol ?? protocol);
+      setLogonType(res.data.logonType);
       setPassword("");
-      setSaved("SFTP settings saved. Open the folder again to use them.");
+      setSaved("Connection saved. Open the folder below to browse.");
+      if (res.data.enabled) setOpen(false);
     });
   };
+
+  const clear = () => {
+    setError(null);
+    setSaved(null);
+    start(async () => {
+      const res = await saveFilesSftpAction({ siteId, kind, connection: null });
+      if (!res.ok) {
+        setError("Could not clear the Files connection.");
+        return;
+      }
+      setCurrent(res.data);
+      setPassword("");
+      setSaved("Files connection cleared.");
+      setOpen(true);
+    });
+  };
+
+  const statusLabel = current.enabled
+    ? `connected · ${current.protocol ?? "sftp"} · ${current.host}${
+        current.logonType === "normal"
+          ? " · normal"
+          : current.logonType === "key"
+            ? " · key file"
+            : " · anonymous"
+      }`
+    : "not configured";
 
   return (
     <div className="rounded-md border">
       <button
         type="button"
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm"
-        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors duration-150 hover:bg-accent/40"
         aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
       >
-        <span className="font-medium">
-          Faster SFTP connection
-          {current.enabled ? (
-            <span className="ml-2 text-xs font-normal text-success">
-              on · {current.host}
-              {current.authKind === "password" ? " · password" : " · key"}
-            </span>
-          ) : (
-            <span className="ml-2 text-xs font-normal text-muted-foreground">off · using SSH</span>
-          )}
+        {open ? (
+          <ChevronDown aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        ) : (
+          <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        )}
+        <span className="min-w-0 flex-1 text-sm font-medium">
+          Files connection
+          <span
+            className={
+              current.enabled
+                ? "ml-2 text-xs font-normal text-success"
+                : "ml-2 text-xs font-normal text-muted-foreground"
+            }
+          >
+            {statusLabel}
+          </span>
         </span>
-        <span className="text-xs text-muted-foreground">{open ? "Hide" : "Show"}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">{open ? "Hide" : "Show"}</span>
       </button>
-      {open && (
+      {open ? (
         <div className="grid gap-3 border-t p-3">
           <p className="text-xs text-muted-foreground">
-            Use the same SFTP host / port / user / password as FileZilla (often{" "}
-            <span className="font-mono">*.sftp.wpengine.com</span> port{" "}
-            <span className="font-mono">2222</span>). The password is sealed into the vault and
-            never shown again. SSH vault keys are optional if your host accepts them.
+            Same idea as FileZilla Site Manager: protocol, host, port, logon type, user, and
+            password or key. This is separate from Overview SSH. Passwords are sealed in the vault
+            and never shown again. Ask for password / Interactive are coming later.
           </p>
           {canWrite ? (
             <>
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  className="size-4"
-                  checked={enabled}
-                  onChange={(e) => setEnabled(e.target.checked)}
-                />
-                Use dedicated SFTP for this environment&apos;s Files tab
-              </label>
-              {enabled && (
-                <div className="grid gap-3 md:grid-cols-2">
-                  <div className="grid gap-1.5 md:col-span-2">
-                    <Label>Authentication</Label>
-                    <div className="flex flex-wrap gap-3 text-sm">
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="radio"
-                          name="files-sftp-auth"
-                          checked={authKind === "password"}
-                          onChange={() => setAuthKind("password")}
-                        />
-                        Password (FileZilla)
-                      </label>
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="radio"
-                          name="files-sftp-auth"
-                          checked={authKind === "key"}
-                          onChange={() => setAuthKind("key")}
-                        />
-                        SSH key in vault
-                      </label>
-                    </div>
-                  </div>
-                  <div className="grid gap-1.5 md:col-span-2">
-                    <Label htmlFor="files-sftp-host">SFTP host</Label>
-                    <Input
-                      id="files-sftp-host"
-                      value={host}
-                      onChange={(e) => setHost(e.target.value)}
-                      placeholder="jpplumbery.sftp.wpengine.com"
-                      autoComplete="off"
-                    />
-                  </div>
-                  <div className="grid gap-1.5">
-                    <Label htmlFor="files-sftp-port">Port</Label>
-                    <Input
-                      id="files-sftp-port"
-                      value={port}
-                      onChange={(e) => setPort(e.target.value)}
-                      inputMode="numeric"
-                      autoComplete="off"
-                    />
-                  </div>
-                  <div className="grid gap-1.5">
-                    <Label htmlFor="files-sftp-user">User</Label>
-                    <Input
-                      id="files-sftp-user"
-                      value={user}
-                      onChange={(e) => setUser(e.target.value)}
-                      placeholder="jpplumbery-anupa"
-                      autoComplete="off"
-                    />
-                  </div>
-                  <div className="grid gap-1.5 md:col-span-2">
-                    <Label htmlFor="files-sftp-path">Remote path</Label>
-                    <Input
-                      id="files-sftp-path"
-                      value={path}
-                      onChange={(e) => setPath(e.target.value)}
-                      placeholder="/sites/jpplumbery"
-                      className="font-mono text-sm"
-                      autoComplete="off"
-                    />
-                  </div>
-                  {authKind === "password" ? (
-                    <div className="grid gap-1.5 md:col-span-2">
-                      <Label htmlFor="files-sftp-password">
-                        Password
-                        {current.passwordSet && authKind === "password" ? (
-                          <span className="ml-2 font-normal text-muted-foreground">
-                            (saved — leave blank to keep)
-                          </span>
-                        ) : null}
-                      </Label>
-                      <Input
-                        id="files-sftp-password"
-                        type="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        autoComplete="new-password"
-                        placeholder={current.passwordSet ? "••••••••" : undefined}
-                      />
-                    </div>
-                  ) : (
-                    <div className="grid gap-1.5 md:col-span-2">
-                      <Label htmlFor="files-sftp-key">SSH key in the vault</Label>
-                      <Select
-                        id="files-sftp-key"
-                        value={credentialRef}
-                        onChange={(e) => setCredentialRef(e.target.value)}
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="grid gap-1.5 md:col-span-2">
+                  <Label htmlFor="files-protocol">Protocol</Label>
+                  <Select
+                    id="files-protocol"
+                    value={protocol}
+                    onChange={(e) => onProtocolChange(e.target.value as FilesProtocol)}
+                  >
+                    {PROTOCOLS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div className="grid gap-1.5 md:col-span-2">
+                  <Label htmlFor="files-host">Host</Label>
+                  <Input
+                    id="files-host"
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                    placeholder="example.sftp.wpengine.com"
+                    autoComplete="off"
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="files-port">Port</Label>
+                  <Input
+                    id="files-port"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                    inputMode="numeric"
+                    autoComplete="off"
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="files-logon">Logon type</Label>
+                  <Select
+                    id="files-logon"
+                    value={logonType}
+                    onChange={(e) => onLogonChange(e.target.value as FilesLogonType)}
+                  >
+                    {LOGONS.map((l) => (
+                      <option
+                        key={l.value}
+                        value={l.value}
+                        disabled={l.disabled || (l.value === "key" && protocol !== "sftp")}
                       >
-                        {credentialNames.map((name) => (
+                        {l.label}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div className="grid gap-1.5 md:col-span-2">
+                  <Label htmlFor="files-user">User</Label>
+                  <Input
+                    id="files-user"
+                    value={logonType === "anonymous" ? "anonymous" : user}
+                    onChange={(e) => setUser(e.target.value)}
+                    disabled={logonType === "anonymous"}
+                    placeholder="install-user"
+                    autoComplete="off"
+                  />
+                </div>
+                <div className="grid gap-1.5 md:col-span-2">
+                  <Label htmlFor="files-path">Default remote path</Label>
+                  <Input
+                    id="files-path"
+                    value={path}
+                    onChange={(e) => setPath(e.target.value)}
+                    placeholder="/"
+                    className="font-mono text-sm"
+                    autoComplete="off"
+                  />
+                </div>
+                {logonType === "normal" ? (
+                  <div className="grid gap-1.5 md:col-span-2">
+                    <Label htmlFor="files-password">
+                      Password
+                      {current.passwordSet ? (
+                        <span className="ml-2 font-normal text-muted-foreground">
+                          (saved — leave blank to keep)
+                        </span>
+                      ) : null}
+                    </Label>
+                    <Input
+                      id="files-password"
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="new-password"
+                      placeholder={current.passwordSet ? "••••••••" : undefined}
+                    />
+                  </div>
+                ) : null}
+                {logonType === "key" ? (
+                  <div className="grid gap-1.5 md:col-span-2">
+                    <Label htmlFor="files-key">Key file (vault SSH key)</Label>
+                    <Select
+                      id="files-key"
+                      value={credentialRef}
+                      onChange={(e) => setCredentialRef(e.target.value)}
+                    >
+                      {credentialNames.length === 0 ? (
+                        <option value="">No vault keys</option>
+                      ) : (
+                        credentialNames.map((name) => (
                           <option key={name} value={name}>
                             {name}
                           </option>
-                        ))}
-                      </Select>
-                    </div>
-                  )}
-                </div>
-              )}
+                        ))
+                      )}
+                    </Select>
+                  </div>
+                ) : null}
+              </div>
               {error && <Notice tone="error">{error}</Notice>}
               {saved && <Notice>{saved}</Notice>}
               <div className="flex flex-wrap gap-2">
-                {enabled && (
+                <Button type="button" size="sm" disabled={pending} onClick={save}>
+                  {pending ? "Saving…" : "Save connection"}
+                </Button>
+                {current.enabled ? (
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
                     disabled={pending}
-                    onClick={() => {
-                      setHost(suggestSftpHost(defaults.host));
-                      setPort("2222");
-                      setPath(defaults.path);
-                      setCredentialRef(defaults.credentialRef);
-                      setAuthKind("password");
-                      setPassword("");
-                      setError(null);
-                      setSaved(null);
-                    }}
+                    onClick={clear}
                   >
-                    Prefill host from site
+                    Clear connection
                   </Button>
-                )}
-                <Button type="button" size="sm" disabled={pending} onClick={save}>
-                  {pending ? "Saving…" : "Save SFTP settings"}
-                </Button>
+                ) : null}
               </div>
             </>
           ) : (
-            <Notice>Only Admins can change SFTP settings.</Notice>
+            <Notice>Only Admins can change the Files connection.</Notice>
           )}
         </div>
-      )}
+      ) : null}
     </div>
   );
-}
-
-function suggestSftpHost(sshHost: string): string {
-  // jpplumbery.ssh.wpengine.net → jpplumbery.sftp.wpengine.com
-  if (sshHost.includes(".ssh.wpengine."))
-    return sshHost
-      .replace(".ssh.wpengine.net", ".sftp.wpengine.com")
-      .replace(".ssh.wpengine.com", ".sftp.wpengine.com");
-  return sshHost;
 }

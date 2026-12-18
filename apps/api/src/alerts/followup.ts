@@ -15,6 +15,7 @@ import {
 } from "@ulixops/shared";
 import type { Db } from "../db";
 import type { Prisma } from "../generated/prisma/client";
+import { orgOfSites, platformOrgId } from "../orgs/platform";
 
 type Tx = Prisma.TransactionClient;
 
@@ -27,6 +28,13 @@ export interface RaiseInput {
   severity: NotificationSeverity;
   siteIds: string[];
   scope?: string | null;
+  /** The company the alert belongs to; default: the sites' org, else the platform org (A199). */
+  orgId?: string;
+  /**
+   * The event is about a staging environment only: it is shown as information (INFO, nothing to
+   * follow up, no Jira task) whatever its kind (A240).
+   */
+  staging?: boolean;
 }
 
 export interface ObserveInput {
@@ -44,6 +52,8 @@ export interface ObserveInput {
   /** What they did, when byUserId (or the owner) is credited. */
   fixAction?: FixAction;
   note: string;
+  /** The company whose alerts are checked; default: the sites' org (see orgForObserve). */
+  orgId?: string;
 }
 
 function event(
@@ -71,11 +81,12 @@ function event(
  */
 function findUnclosed(
   tx: Tx | Db,
-  input: { kind: string; siteIds?: string[]; scope?: string | null },
+  input: { kind: string; siteIds?: string[]; scope?: string | null; orgId?: string },
 ) {
   const scope = input.scope ?? null;
   return tx.alert.findMany({
     where: {
+      ...(input.orgId ? { orgId: input.orgId } : {}),
       kind: input.kind,
       status: { in: UNCLOSED },
       ...(input.siteIds
@@ -86,6 +97,33 @@ function findUnclosed(
         : { scope }),
     },
     orderBy: { lastRaisedAt: "desc" },
+  });
+}
+
+/** How long a closed alert whose Jira task is still open can take the problem back (A239). */
+const REVIVE_WINDOW_MS = 30 * 86_400_000;
+
+/**
+ * A closed alert for exactly this problem whose Jira task is not Done (or not yet read), so
+ * the problem coming back belongs to that task instead of starting a second one (A239).
+ */
+function findRevivable(
+  tx: Tx,
+  input: { kind: string; siteIds: string[]; scope: string | null; orgId: string },
+  at: Date,
+) {
+  return tx.alert.findFirst({
+    where: {
+      orgId: input.orgId,
+      kind: input.kind,
+      status: { in: ["VERIFIED", "AUTO_CLEARED"] },
+      jiraKey: { not: null },
+      OR: [{ jiraStatusCategory: null }, { jiraStatusCategory: { not: "done" } }],
+      closedAt: { gte: new Date(at.getTime() - REVIVE_WINDOW_MS) },
+      siteIds: { equals: input.siteIds },
+      ...(input.scope ? { AND: [{ OR: [{ scope: input.scope }, { scope: null }] }] } : {}),
+    },
+    orderBy: { closedAt: "desc" },
   });
 }
 
@@ -101,21 +139,39 @@ const UNRESOLVE = {
   closedAt: null,
 } as const;
 
+/** The alert an event belongs to; `quiet` = it repeats a problem that already has a Jira task. */
+export interface RaisedAlert {
+  id: string;
+  quiet: boolean;
+}
+
 /**
  * Records a notification-worthy event as an Alert and returns its id. A repeat of an unclosed
  * problem joins that Alert; a repeat after someone reported it fixed rejects that fix.
  */
 export async function raiseAlert(db: Db, input: RaiseInput, at: Date): Promise<string> {
+  return (await raiseAlertQuietly(db, input, at)).id;
+}
+
+/**
+ * Like `raiseAlert`, and says whether the event is a repeat of a problem whose Jira task is
+ * open (A239). Those are counted on the alert but not announced again: no new notification,
+ * email or popup, so nobody mistakes the repeat for a new problem and opens a second task.
+ * A repeat after a claimed fix is always announced: that fix did not hold.
+ */
+export async function raiseAlertQuietly(db: Db, input: RaiseInput, at: Date): Promise<RaisedAlert> {
   const siteIds = [...new Set(input.siteIds)].sort();
   const scope = input.scope ?? null;
+  const orgId = input.orgId ?? (await orgOfSites(db, siteIds));
   const base = {
+    orgId,
     kind: input.kind,
     title: input.title.slice(0, 200),
     body: input.body.slice(0, 2000),
     severity: input.severity,
   };
 
-  if (!isActionableKind(input.kind)) {
+  if (input.staging || !isActionableKind(input.kind)) {
     const created = await db.$transaction(async (tx) => {
       const alert = await tx.alert.create({
         data: {
@@ -130,12 +186,12 @@ export async function raiseAlert(db: Db, input: RaiseInput, at: Date): Promise<s
         },
       });
       await event(tx, alert.id, "RAISED", at);
-      return alert.id;
+      return { id: alert.id, quiet: false };
     });
     for (const problem of RECOVERY_ALERT_KINDS[input.kind] ?? []) {
       await observeAlerts(
         db,
-        { kind: problem, siteIds, scope, ok: true, note: input.title.slice(0, 200) },
+        { kind: problem, siteIds, scope, orgId, ok: true, note: input.title.slice(0, 200) },
         at,
       );
     }
@@ -143,8 +199,32 @@ export async function raiseAlert(db: Db, input: RaiseInput, at: Date): Promise<s
   }
 
   return db.$transaction(async (tx) => {
-    const [existing] = await findUnclosed(tx, { kind: input.kind, siteIds, scope });
+    const [existing] = await findUnclosed(tx, { kind: input.kind, siteIds, scope, orgId });
     if (!existing) {
+      const back = await findRevivable(tx, { kind: input.kind, siteIds, scope, orgId }, at);
+      if (back) {
+        await tx.alert.update({
+          where: { id: back.id },
+          data: {
+            ...base,
+            scope: back.scope ?? scope,
+            ...UNRESOLVE,
+            status: back.ownerId ? "ACKNOWLEDGED" : "OPEN",
+            occurrences: { increment: 1 },
+            lastRaisedAt: at,
+            reopenCount: { increment: 1 },
+          },
+        });
+        if (back.resolvedById)
+          await event(tx, back.id, "REJECTED", at, {
+            subjectUserId: back.resolvedById,
+            note: `The problem came back after the fix: ${base.title}`,
+          });
+        await event(tx, back.id, "REOPENED", at, {
+          note: `The problem came back while Jira task ${back.jiraKey} is still open: ${base.title}`,
+        });
+        return { id: back.id, quiet: true };
+      }
       const alert = await tx.alert.create({
         data: {
           ...base,
@@ -157,7 +237,7 @@ export async function raiseAlert(db: Db, input: RaiseInput, at: Date): Promise<s
         },
       });
       await event(tx, alert.id, "RAISED", at);
-      return alert.id;
+      return { id: alert.id, quiet: false };
     }
     const wasResolved = existing.status === "RESOLVED";
     await tx.alert.update({
@@ -176,7 +256,7 @@ export async function raiseAlert(db: Db, input: RaiseInput, at: Date): Promise<s
         note: `The problem was reported again after the fix: ${base.title}`,
       });
     await event(tx, existing.id, "REPEATED", at, { note: base.title });
-    return existing.id;
+    return { id: existing.id, quiet: existing.jiraKey !== null && !wasResolved };
   });
 }
 
@@ -186,7 +266,7 @@ export async function raiseAlert(db: Db, input: RaiseInput, at: Date): Promise<s
  */
 export async function observeAlerts(db: Db, input: ObserveInput, at: Date): Promise<void> {
   try {
-    const alerts = await findUnclosed(db, input);
+    const alerts = await findUnclosed(db, { ...input, orgId: await orgForObserve(db, input) });
     for (const alert of alerts) {
       await db.$transaction(async (tx) => {
         // Re-read inside the transaction: a person may have acted in between.
@@ -208,9 +288,7 @@ export async function observeAlerts(db: Db, input: ObserveInput, at: Date): Prom
         // - byUserId from a hub action (mark-safe, clean scan, approval), or
         // - ownerId if someone already took the alert and a later check came back clean.
         const solverId =
-          current.status === "RESOLVED"
-            ? null
-            : (input.byUserId ?? current.ownerId ?? null);
+          current.status === "RESOLVED" ? null : (input.byUserId ?? current.ownerId ?? null);
         if (solverId) {
           const fixAction =
             input.fixAction ??
@@ -320,6 +398,18 @@ export async function markSeen(
   return rows.length;
 }
 
+/**
+ * Which company's alerts a check may close: the given org, else the sites' org. Without sites,
+ * a scope is a record id (environment, approval, user) and matches across orgs on its own;
+ * a check with neither is hub-wide and belongs to the platform org (A199).
+ */
+async function orgForObserve(db: Db, input: ObserveInput): Promise<string | undefined> {
+  if (input.orgId) return input.orgId;
+  if (input.siteIds && input.siteIds.length > 0) return orgOfSites(db, input.siteIds);
+  if (input.scope) return undefined;
+  return platformOrgId(db);
+}
+
 // ---- People acting on an alert ----------------------------------------------------------------
 
 export type FollowupError = "not_found" | "forbidden" | "alert_state";
@@ -327,8 +417,14 @@ export type FollowupResult =
   | { ok: true; siteIds: string[]; kind: string; status: AlertStatus }
   | { ok: false; error: FollowupError };
 
-async function loadForActor(db: Db, alertId: string, user: { id: string }, anyAlert: boolean) {
-  const alert = await db.alert.findUnique({ where: { id: alertId } });
+async function loadForActor(
+  db: Db,
+  alertId: string,
+  user: { id: string; orgId: string },
+  anyAlert: boolean,
+) {
+  // Another company's alert looks exactly like one that does not exist (A199).
+  const alert = await db.alert.findFirst({ where: { id: alertId, orgId: user.orgId } });
   if (!alert) return null;
   if (anyAlert) return alert;
   const mine = await db.notification.count({ where: { alertId, userId: user.id } });
@@ -369,7 +465,7 @@ async function guarded(run: () => Promise<FollowupResult>): Promise<FollowupResu
 export function acknowledgeAlert(
   db: Db,
   alertId: string,
-  user: { id: string; canTrack: boolean },
+  user: { id: string; orgId: string; canTrack: boolean },
   at: Date,
 ): Promise<FollowupResult> {
   return guarded(async () => {
@@ -400,7 +496,7 @@ export function acknowledgeAlert(
 export function resolveAlert(
   db: Db,
   alertId: string,
-  user: { id: string; canTrack: boolean },
+  user: { id: string; orgId: string; canTrack: boolean },
   body: ResolveAlertRequest,
   at: Date,
 ): Promise<FollowupResult> {
@@ -432,12 +528,12 @@ export function resolveAlert(
 export function verifyAlert(
   db: Db,
   alertId: string,
-  user: { id: string },
+  user: { id: string; orgId: string },
   body: VerifyAlertRequest,
   at: Date,
 ): Promise<FollowupResult> {
   return guarded(async () => {
-    const alert = await db.alert.findUnique({ where: { id: alertId } });
+    const alert = await db.alert.findFirst({ where: { id: alertId, orgId: user.orgId } });
     if (!alert) return { ok: false, error: "not_found" };
     const status = await db.$transaction(async (tx) => {
       if (body.outcome === "CONFIRMED") {
@@ -470,6 +566,55 @@ export function verifyAlert(
       if (action === "reopen")
         await event(tx, alert.id, "REOPENED", at, { userId: user.id, note: body.note });
       return next;
+    });
+    return { ok: true, siteIds: alert.siteIds, kind: alert.kind, status };
+  });
+}
+
+/**
+ * The Jira task of an alert moved to Done (A231, A228): the work is complete, so the alert is
+ * reported fixed and closed in one step, with no Super Admin confirmation. An alert that was
+ * already "Fix reported" and waiting for a check is closed the same way. Approval alerts close
+ * when the request is decided, so they are left alone.
+ */
+export function resolveFromJira(
+  db: Db,
+  alertId: string,
+  jira: { key: string; status: string },
+  at: Date,
+): Promise<FollowupResult> {
+  return guarded(async () => {
+    const alert = await db.alert.findUnique({ where: { id: alertId } });
+    if (!alert) return { ok: false, error: "not_found" };
+    if (!alert.actionable || alert.kind === "approval.requested")
+      return { ok: false, error: "alert_state" };
+    const note = `Jira task ${jira.key} was moved to ${jira.status}.`;
+    const status = await db.$transaction(async (tx) => {
+      let current = alert;
+      if (alert.status === "OPEN" || alert.status === "ACKNOWLEDGED") {
+        const resolved = await move(tx, alert, "resolve", {
+          resolvedAt: at,
+          resolvedById: alert.ownerId,
+          resolution: "FIXED",
+          fixAction: "other",
+          resolutionNote: note,
+        });
+        if (!resolved) throw new Conflict();
+        await event(tx, alert.id, "RESOLVED", at, { userId: alert.ownerId, note });
+        current = { ...alert, status: resolved };
+      }
+      const closed = await move(tx, current, "confirm", {
+        verifiedAt: at,
+        verifiedById: null,
+        closedAt: at,
+      });
+      if (!closed) throw new Conflict();
+      await event(tx, alert.id, "CONFIRMED", at, {
+        userId: null,
+        subjectUserId: alert.resolvedById ?? alert.ownerId,
+        note: `Closed: ${note}`,
+      });
+      return closed;
     });
     return { ok: true, siteIds: alert.siteIds, kind: alert.kind, status };
   });

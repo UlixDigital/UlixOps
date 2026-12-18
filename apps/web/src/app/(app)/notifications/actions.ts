@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { ActionState } from "@/components/action-form";
 import { apiSend } from "@/lib/api";
 import { apiAuth } from "@/lib/auth";
+import { jiraNotice } from "@/lib/jira-notice";
 import { errorMessage } from "@/lib/messages";
 
 const Ok = z.object({ ok: z.literal(true) });
@@ -15,7 +16,7 @@ export async function markReadAction(_prev: ActionState, form: FormData): Promis
   const res = await apiSend("POST", `/notifications/${id.data}/read`, {}, Ok, await apiAuth());
   if (!res.ok) return { error: errorMessage(res.error) };
   revalidatePath("/notifications");
-  revalidatePath("/");
+  revalidatePath("/dashboard");
   return {};
 }
 
@@ -23,7 +24,7 @@ export async function markAllReadAction(_prev: ActionState, _form: FormData): Pr
   const res = await apiSend("POST", "/notifications/read-all", {}, Ok, await apiAuth());
   if (!res.ok) return { error: errorMessage(res.error) };
   revalidatePath("/notifications");
-  revalidatePath("/");
+  revalidatePath("/dashboard");
   return {};
 }
 
@@ -33,6 +34,22 @@ export async function markSeenAction(ids: string[]): Promise<void> {
   if (!body.success) return;
   await apiSend("POST", "/notifications/seen", body.data, Ok, await apiAuth());
 }
+
+/** "I'm on it" also opens and assigns the Jira task (A231); what happened comes back as `jira`. */
+const AckResult = z.object({
+  ok: z.literal(true),
+  jira: z
+    .union([
+      z.object({
+        key: z.string(),
+        created: z.boolean(),
+        assign: z.enum(["assigned", "no_match", "failed", "none"]),
+      }),
+      z.object({ pending: z.literal(true) }),
+      z.object({ error: z.string() }),
+    ])
+    .optional(),
+});
 
 /** "I'm on it": the user takes the alert. */
 export async function acknowledgeAlertAction(
@@ -45,12 +62,19 @@ export async function acknowledgeAlertAction(
     "POST",
     `/notifications/alerts/${id.data}/acknowledge`,
     {},
-    Ok,
+    AckResult,
     await apiAuth(),
+    { timeoutMs: 20_000 },
   );
   if (!res.ok) return { error: errorMessage(res.error) };
   revalidatePath("/notifications");
   revalidatePath("/follow-up");
+  const jira = res.data.jira;
+  if (jira && "key" in jira) return { notice: jiraNotice(jira.key, jira.created, jira.assign) };
+  if (jira && "pending" in jira)
+    return { notice: "Taken. The Jira task is still being opened; it will show on the alert." };
+  if (jira && "error" in jira)
+    return { notice: "Taken, but the Jira task couldn't be opened. Open the alert to retry." };
   return {};
 }
 

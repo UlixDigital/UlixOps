@@ -2,6 +2,12 @@
 // The token is read from the vault per job and only ever sent to api.cloudflare.com; it never
 // appears in a result or an error.
 import {
+  CF_METRIC_DAYS,
+  CF_SUMMARY_DAYS,
+  CfFirewall,
+  CfMetrics,
+  CfSettings,
+  type CfInsightsResult,
   CfZone,
   CLOUDFLARE_TOKEN_REF,
   DnsRecord,
@@ -13,6 +19,7 @@ import {
   type DnsZonesResult,
   MAX_DNS_RECORDS,
   MAX_DNS_ZONES,
+  statusGroup,
 } from "@ulixops/shared";
 import { z } from "zod";
 import { redact } from "./redact";
@@ -251,5 +258,280 @@ export function purgeCache(
       everything ? { purge_everything: true } : { files: urls },
     );
     return { ok: true as const };
+  });
+}
+
+// ---- Insights (A218): read-only metrics, security settings, firewall events -----------------
+
+const GraphEnvelope = z.object({
+  data: z.unknown().optional(),
+  errors: z.array(z.object({ message: z.string() })).nullish(),
+});
+
+/** Cloudflare's GraphQL Analytics API. Read-only queries only; the zone id is validated upstream. */
+async function graphql(deps: CloudflareDeps, secret: string, query: string): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const res = await (deps.fetchImpl ?? fetch)(`${API}/graphql`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+      signal: controller.signal,
+      redirect: "error",
+    });
+    const parsed = GraphEnvelope.safeParse(await res.json().catch(() => null));
+    if (!parsed.success) throw new CfError(`Cloudflare analytics answered HTTP ${res.status}.`);
+    if (parsed.data.errors?.length || !res.ok)
+      throw new CfError(
+        redact(
+          `Cloudflare analytics: ${parsed.data.errors?.map((e) => e.message).join("; ") || `HTTP ${res.status}`}.`,
+          [secret],
+          300,
+        ),
+      );
+    return parsed.data.data;
+  } catch (error) {
+    if (error instanceof CfError) throw error;
+    throw new CfError("Couldn't reach Cloudflare analytics.");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const dayStr = (d: Date) => d.toISOString().slice(0, 10);
+
+const MetricsData = z.object({
+  viewer: z.object({
+    zones: z.array(
+      z.object({
+        httpRequests1dGroups: z.array(
+          z.object({
+            dimensions: z.object({ date: z.string() }),
+            sum: z.object({
+              requests: z.number(),
+              cachedRequests: z.number(),
+              bytes: z.number(),
+              cachedBytes: z.number(),
+              threats: z.number(),
+              responseStatusMap: z.array(
+                z.object({ edgeResponseStatus: z.number(), requests: z.number() }),
+              ),
+            }),
+            uniq: z.object({ uniques: z.number() }),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
+
+async function readMetrics(deps: CloudflareDeps, secret: string, zoneId: string, now: Date) {
+  const since = dayStr(new Date(now.getTime() - (CF_METRIC_DAYS - 1) * 86_400_000));
+  const data = MetricsData.parse(
+    await graphql(
+      deps,
+      secret,
+      `{ viewer { zones(filter: { zoneTag: "${zoneId}" }) { httpRequests1dGroups(limit: ${CF_METRIC_DAYS}, orderBy: [date_ASC], filter: { date_geq: "${since}" }) { dimensions { date } sum { requests cachedRequests bytes cachedBytes threats responseStatusMap { edgeResponseStatus requests } } uniq { uniques } } } } }`,
+    ),
+  );
+  const groups = data.viewer.zones[0]?.httpRequests1dGroups ?? [];
+  const status = new Map<string, number>();
+  const days = groups.map((g, i) => {
+    // The status split stays a 7-day figure even though the day series now covers a month.
+    for (const s of i >= groups.length - CF_SUMMARY_DAYS ? g.sum.responseStatusMap : []) {
+      const k = statusGroup(s.edgeResponseStatus);
+      status.set(k, (status.get(k) ?? 0) + s.requests);
+    }
+    return {
+      date: g.dimensions.date,
+      requests: g.sum.requests,
+      cachedRequests: g.sum.cachedRequests,
+      bytes: g.sum.bytes,
+      cachedBytes: g.sum.cachedBytes,
+      threats: g.sum.threats,
+      uniques: g.uniq.uniques,
+    };
+  });
+  return CfMetrics.parse({
+    days,
+    statuses: [...status].map(([group, requests]) => ({ group, requests })),
+  });
+}
+
+const SettingRows = z.array(z.object({ id: z.string(), value: z.unknown() }));
+const Rulesets = z.array(z.object({ phase: z.string().optional(), kind: z.string().optional() }));
+
+const str = (v: unknown) => (typeof v === "string" ? v : null);
+const on = (v: unknown) => (typeof v === "string" ? v === "on" : null);
+
+async function readSettings(deps: CloudflareDeps, secret: string, zoneId: string) {
+  const out: z.infer<typeof CfSettings> = {
+    sslMode: null,
+    alwaysUseHttps: null,
+    minTlsVersion: null,
+    tls13: null,
+    automaticHttpsRewrites: null,
+    securityLevel: null,
+    browserCheck: null,
+    developmentMode: null,
+    botFightMode: null,
+    dnssec: null,
+    managedWaf: null,
+    customRules: null,
+  };
+  // Each piece is its own call: a token without one scope still shows the rest.
+  const parts = await Promise.allSettled([
+    call(deps, secret, "GET", `/zones/${zoneId}/settings`),
+    call(deps, secret, "GET", `/zones/${zoneId}/bot_management`),
+    call(deps, secret, "GET", `/zones/${zoneId}/dnssec`),
+    call(deps, secret, "GET", `/zones/${zoneId}/rulesets`),
+  ]);
+  const [settings, bots, dnssec, rulesets] = parts;
+  if (settings.status === "fulfilled") {
+    const map = new Map(SettingRows.parse(settings.value.result).map((r) => [r.id, r.value]));
+    out.sslMode = str(map.get("ssl"));
+    out.alwaysUseHttps = on(map.get("always_use_https"));
+    out.minTlsVersion = str(map.get("min_tls_version"));
+    out.tls13 = str(map.get("tls_1_3"));
+    out.automaticHttpsRewrites = on(map.get("automatic_https_rewrites"));
+    out.securityLevel = str(map.get("security_level"));
+    out.browserCheck = on(map.get("browser_check"));
+    out.developmentMode = on(map.get("development_mode"));
+  }
+  if (bots.status === "fulfilled") {
+    const parsed = z.object({ fight_mode: z.boolean().optional() }).safeParse(bots.value.result);
+    if (parsed.success && parsed.data.fight_mode !== undefined)
+      out.botFightMode = parsed.data.fight_mode;
+  }
+  if (dnssec.status === "fulfilled") {
+    const parsed = z.object({ status: z.string() }).safeParse(dnssec.value.result);
+    if (parsed.success) out.dnssec = parsed.data.status;
+  }
+  if (rulesets.status === "fulfilled") {
+    const parsed = Rulesets.safeParse(rulesets.value.result);
+    if (parsed.success) {
+      out.managedWaf = parsed.data.some(
+        (r) => r.phase === "http_request_firewall_managed" || r.kind === "managed",
+      );
+      out.customRules = parsed.data.some((r) => r.phase === "http_request_firewall_custom");
+    }
+  }
+  if (parts.every((p) => p.status === "rejected")) {
+    const first = parts[0];
+    throw first.status === "rejected" && first.reason instanceof CfError
+      ? first.reason
+      : new CfError("Cloudflare settings couldn't be read.");
+  }
+  return CfSettings.parse(out);
+}
+
+const FirewallGroups = z.object({
+  viewer: z.object({
+    zones: z.array(
+      z.object({
+        byAction: z.array(
+          z.object({ count: z.number(), dimensions: z.object({ action: z.string() }) }),
+        ),
+      }),
+    ),
+  }),
+});
+const FirewallRecent = z.object({
+  viewer: z.object({
+    zones: z.array(
+      z.object({
+        recent: z.array(
+          z.object({
+            action: z.string(),
+            source: z.string(),
+            datetime: z.string(),
+            clientCountryName: z.string().nullish(),
+            clientRequestHTTPHost: z.string().nullish(),
+            clientRequestPath: z.string().nullish(),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
+
+/** Free-plan zones don't get firewall analytics; say that instead of Cloudflare's raw error. */
+const PLAN_NOTE =
+  "Firewall analytics aren't included in this zone's Cloudflare plan (or the token lacks Analytics Read).";
+
+async function readFirewall(deps: CloudflareDeps, secret: string, zoneId: string, now: Date) {
+  const since = new Date(now.getTime() - 24 * 3_600_000).toISOString().replace(/\.\d+Z$/, "Z");
+  const filter = `{ datetime_geq: "${since}" }`;
+  const zone = `zones(filter: { zoneTag: "${zoneId}" })`;
+  // Two separate queries: if the plan allows one but not the other, the allowed one still shows.
+  const [groups, recent] = await Promise.allSettled([
+    graphql(
+      deps,
+      secret,
+      `{ viewer { ${zone} { byAction: firewallEventsAdaptiveGroups(limit: 20, filter: ${filter}, orderBy: [count_DESC]) { count dimensions { action } } } } }`,
+    ),
+    graphql(
+      deps,
+      secret,
+      `{ viewer { ${zone} { recent: firewallEventsAdaptive(limit: 15, filter: ${filter}, orderBy: [datetime_DESC]) { action source datetime clientCountryName clientRequestHTTPHost clientRequestPath } } } }`,
+    ),
+  ]);
+  if (groups.status === "rejected" && recent.status === "rejected") {
+    const text = groups.reason instanceof Error ? groups.reason.message : "";
+    throw new CfError(/does not have access/i.test(text) ? PLAN_NOTE : text || PLAN_NOTE);
+  }
+  const byAction =
+    groups.status === "fulfilled"
+      ? (FirewallGroups.parse(groups.value).viewer.zones[0]?.byAction ?? [])
+      : [];
+  const events =
+    recent.status === "fulfilled"
+      ? (FirewallRecent.parse(recent.value).viewer.zones[0]?.recent ?? [])
+      : [];
+  // Free plans can return events but empty groups: count what we have so the summary isn't blank.
+  const counted = new Map<string, number>();
+  if (byAction.length === 0)
+    for (const e of events) counted.set(e.action, (counted.get(e.action) ?? 0) + 1);
+  return CfFirewall.parse({
+    byAction:
+      byAction.length > 0
+        ? byAction.map((a) => ({ action: a.dimensions.action, count: a.count }))
+        : [...counted]
+            .map(([action, count]) => ({ action, count }))
+            .sort((a, b) => b.count - a.count),
+    recent: events.map((e) => ({
+      at: e.datetime,
+      action: e.action,
+      source: e.source,
+      country: e.clientCountryName ?? null,
+      host: e.clientRequestHTTPHost ?? null,
+      path: e.clientRequestPath?.slice(0, 300) ?? null,
+    })),
+  });
+}
+
+/** Reads one zone's metrics, security settings and firewall events. Only GET and read queries. */
+export function getInsights(
+  zoneId: string,
+  deps: CloudflareDeps & { now?: () => Date },
+): Promise<CfInsightsResult> {
+  const now = (deps.now ?? (() => new Date()))();
+  return withToken(deps, async (secret) => {
+    const part = async <T>(run: () => Promise<T>) => {
+      try {
+        return { ok: true as const, data: await run() };
+      } catch (error) {
+        const message =
+          error instanceof CfError ? error.message : "Cloudflare answered in an unexpected shape.";
+        return { ok: false as const, error: redact(message, [secret], 300) };
+      }
+    };
+    const [metrics, settings, firewall] = await Promise.all([
+      part(() => readMetrics(deps, secret, zoneId, now)),
+      part(() => readSettings(deps, secret, zoneId)),
+      part(() => readFirewall(deps, secret, zoneId, now)),
+    ]);
+    return { ok: true as const, insights: { zoneId, metrics, settings, firewall } };
   });
 }

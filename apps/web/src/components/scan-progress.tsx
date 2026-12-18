@@ -1,5 +1,6 @@
 // Live malware scan progress (A143). The percentage is real: files copied (estimated against the
 // site's last scan), then files ClamAV has checked.
+import { widthPct } from "@/lib/pct-class";
 import type { MalwareScanView } from "@ulixops/shared";
 import { timeAgo } from "@/lib/format";
 
@@ -35,8 +36,7 @@ export function ScanProgress({ scan }: { scan: MalwareScanView }) {
         className="h-2 overflow-hidden rounded-full bg-muted"
       >
         <div
-          className="h-full rounded-full bg-primary transition-[width] duration-150"
-          style={{ width: `${Math.max(2, percent)}%` }}
+          className={`h-full rounded-full bg-primary transition-[width] duration-150 ${widthPct(Math.max(2, percent))}`}
         />
       </div>
       <p className="text-xs text-muted-foreground">

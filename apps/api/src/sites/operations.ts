@@ -1,6 +1,6 @@
 // Site detail (spec screen 5, Build Order step 6): inventory over WP-CLI, plugin activate /
 // deactivate and emergency actions, each run by the runner and kept as a job log.
-import { randomUUID } from "node:crypto";
+import { claimEnvLock, releaseEnvLock } from "./env-lock";
 import {
   type Command,
   EnvKind,
@@ -22,8 +22,8 @@ import { z } from "zod";
 import { raiseAlert } from "../alerts";
 import { audit } from "../audit";
 import type { Db } from "../db";
+import type { Prisma } from "../generated/prisma/client";
 import {
-  Prisma,
   type Site,
   type SiteEnvironment,
   type SiteInventory,
@@ -33,6 +33,8 @@ import { authorize, clientIpOf, permitted, sessionOf } from "../http/guard";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
 import { afterInventoryChange } from "../vulnerabilities/service";
+import { findSiteForUser } from "./access";
+import { sshTargetOf } from "./ssh-target";
 
 export interface SiteOpsDeps {
   db: Db;
@@ -237,9 +239,8 @@ export function siteOpsRouter(deps: SiteOpsDeps): Router {
     const kind = EnvKind.safeParse(String(req.params.kind ?? "").toUpperCase());
     const site =
       id.success && kind.success
-        ? await db.site.findUnique({
-            where: { id: id.data },
-            include: { environments: { where: { kind: kind.data } } },
+        ? await findSiteForUser(db, sessionOf(req).user, id.data, {
+            environments: { where: { kind: kind.data } },
           })
         : null;
     const env = site?.environments[0];
@@ -270,25 +271,12 @@ export function siteOpsRouter(deps: SiteOpsDeps): Router {
    * Returns the claim's token, or null when another job holds the environment.
    */
   async function claim(environmentId: string): Promise<string | null> {
-    const token = randomUUID();
-    const at = now();
-    try {
-      await db.siteEnvironmentLock.create({ data: { environmentId, token, lockedAt: at } });
-      return token;
-    } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002"))
-        throw error;
-    }
-    const taken = await db.siteEnvironmentLock.updateMany({
-      where: { environmentId, lockedAt: { lt: new Date(at.getTime() - SITE_JOB_STALE_MS) } },
-      data: { token, lockedAt: at },
-    });
-    return taken.count === 1 ? token : null;
+    return claimEnvLock(db, environmentId, now);
   }
 
   /** Releases a claim; a no-op if a later claimant already took over a stale lock. */
   const release = (environmentId: string, token: string) =>
-    db.siteEnvironmentLock.deleteMany({ where: { environmentId, token } });
+    releaseEnvLock(db, environmentId, token);
 
   /**
    * Runs one job on the runner and records it: a job row (the job log), an audit row and,
@@ -409,14 +397,7 @@ export function siteOpsRouter(deps: SiteOpsDeps): Router {
     return { job: jobView(finished, await emails([userId])), hostKeyMismatch };
   }
 
-  const targetOf = (env: SiteEnvironment & { hostKey: string }) => ({
-    host: env.sshHost,
-    port: env.sshPort,
-    user: env.sshUser,
-    wpPath: env.wpPath,
-    credentialRef: env.credentialRef,
-    hostKey: env.hostKey,
-  });
+  const targetOf = (env: SiteEnvironment & { hostKey: string }) => sshTargetOf(env);
   const pinned = (env: SiteEnvironment): env is SiteEnvironment & { hostKey: string } =>
     env.hostKey !== null;
 
@@ -455,14 +436,7 @@ export function siteOpsRouter(deps: SiteOpsDeps): Router {
       const raw = await deps.runner.run(
         {
           type: "remote.command",
-          target: {
-            host: env.sshHost,
-            port: env.sshPort,
-            user: env.sshUser,
-            wpPath: env.wpPath,
-            credentialRef: env.credentialRef,
-            hostKey: env.hostKey,
-          },
+          target: sshTargetOf(env),
           command: { op: "maintenance.status" },
         },
         20_000,
@@ -502,6 +476,10 @@ export function siteOpsRouter(deps: SiteOpsDeps): Router {
     const found = await load(req, res);
     if (!found) return;
     const { site, env } = found;
+    if (site.platform === "CUSTOM") {
+      res.status(409).json({ error: "custom_site" });
+      return;
+    }
     if (!(await ready(res, site, env)) || !pinned(env)) return;
     const previous = await db.siteInventory.findUnique({ where: { environmentId: env.id } });
     let stored: SiteInventory | null = null;
@@ -649,7 +627,7 @@ export function siteOpsRouter(deps: SiteOpsDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    if (!(await db.site.findUnique({ where: { id: id.data }, select: { id: true } }))) {
+    if (!(await findSiteForUser(db, sessionOf(req).user, id.data))) {
       res.status(404).json({ error: "not_found" });
       return;
     }

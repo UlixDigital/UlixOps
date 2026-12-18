@@ -9,7 +9,6 @@ import { runFullBackup } from "./full-backup";
 import { runFullRestore } from "./full-restore";
 import { handleJob } from "./jobs";
 import { runMalwareScan } from "./malware-scan";
-import { SnapshotStore } from "./snapshot-store";
 import { unpackTar } from "./tar";
 import { FakeDrive } from "./testing/fake-drive";
 import { ssh2Connector } from "./ssh";
@@ -33,6 +32,7 @@ describe.runIf(host && port)("SSH to the local test site", { timeout: 60_000 }, 
     user: "wpdev",
     wpPath: "/var/www/html",
     credentialRef: "SSH_KEY_TEST_WP",
+    vaultScope: "platform",
     hostKey: null,
   };
   const deps = { vault, ssh: ssh2Connector };
@@ -178,13 +178,30 @@ describe.runIf(host && port)("SSH to the local test site", { timeout: 60_000 }, 
     expect(JSON.stringify(result)).not.toContain("PRIVATE KEY");
   });
 
+  /** Snapshots go to a fake Google Drive, never to a real one or to local disk (A211). */
+  function snapshotDeps() {
+    const drive = new FakeDrive();
+    const driveVault = new MemoryVault();
+    const at = new Date().toISOString();
+    for (const [k, value] of Object.entries({
+      GOOGLE_DRIVE_CLIENT_ID: "cid.apps.googleusercontent.com",
+      GOOGLE_DRIVE_CLIENT_SECRET: "GOCSPX-secretvalue",
+      GOOGLE_DRIVE_REFRESH_TOKEN: "1//refreshTOKENvalue",
+      BACKUP_ENCRYPTION_KEY: "ab".repeat(32),
+    }))
+      driveVault.secrets.set(k, { value, at });
+    for (const [k, v] of vault.secrets) driveVault.secrets.set(k, v);
+    return {
+      vault: driveVault,
+      ssh: ssh2Connector,
+      snapshotDrive: { fetchImpl: drive.fetch, sleep: async () => undefined },
+    };
+  }
+
   it("takes a quick snapshot of a plugin and restores it", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "ulixops-snap-ssh-"));
-    const key = "ab".repeat(32);
-    const snapshots = { store: new SnapshotStore(dir), encryptionKey: key };
-    const snapDeps = { vault, ssh: ssh2Connector, snapshots };
+    const snapDeps = snapshotDeps();
     const backupId = "testsnap001";
-    try {
+    {
       const captured = (await handleJob(
         {
           type: "site.snapshot",
@@ -212,26 +229,18 @@ describe.runIf(host && port)("SSH to the local test site", { timeout: 60_000 }, 
           backupId,
           plugin: "hello",
           includesDb: false,
-          // Content-addressed blobs (A103) are found by location, not by backup id.
-          location: captured.location ?? undefined,
+          location: captured.location ?? "",
         },
         snapDeps,
       )) as { ok: boolean; detail: string };
       expect(restored.ok).toBe(true);
       expect(restored.detail).toMatch(/Restored hello/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("deletes an inactive plugin and brings it back from its snapshot (A137)", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "ulixops-del-ssh-"));
-    const snapDeps = {
-      vault,
-      ssh: ssh2Connector,
-      snapshots: { store: new SnapshotStore(dir), encryptionKey: "cd".repeat(32) },
-    };
-    try {
+    const snapDeps = snapshotDeps();
+    {
       expect(statusOf(await inventory(), "hello")).toBe("inactive");
       const captured = (await handleJob(
         {
@@ -255,14 +264,12 @@ describe.runIf(host && port)("SSH to the local test site", { timeout: 60_000 }, 
           backupId: "testdel001",
           plugin: "hello",
           includesDb: false,
-          location: captured.location ?? undefined,
+          location: captured.location ?? "",
         },
         snapDeps,
       )) as { ok: boolean };
       expect(restored.ok).toBe(true);
       expect(statusOf(await inventory(), "hello")).toBe("inactive");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 

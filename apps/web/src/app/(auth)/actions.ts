@@ -51,7 +51,7 @@ async function startSession(session: SessionResponse): Promise<never> {
     expires: new Date(session.expiresAt),
   });
   clearCookie(jar, COOKIES.challenge);
-  redirect("/");
+  redirect("/dashboard");
 }
 
 async function challengeExpired(): Promise<never> {
@@ -67,10 +67,11 @@ export async function loginAction(_prev: FormState, form: FormData): Promise<For
       password: field(form, "password"),
       context: await requestContext(),
     },
-    ChallengeResponse,
+    // A local DEV_SKIP_2FA API answers with a session straight away (A197).
+    z.union([SessionResponse, ChallengeResponse]),
   );
   if (!res.ok) return { error: message(res.error) };
-  return saveChallenge(res.data);
+  return "sessionToken" in res.data ? startSession(res.data) : saveChallenge(res.data);
 }
 
 async function submitCode(path: string, form: FormData): Promise<FormState> {
@@ -133,6 +134,36 @@ export async function setPasswordAction(_prev: FormState, form: FormData): Promi
     ChallengeResponse,
   );
   if (!res.ok) return { error: message(res.error) };
+  return saveChallenge(res.data);
+}
+
+/** A company's invited Owner registers the company (A202); 2FA setup comes next. */
+export async function registerCompanyAction(_prev: FormState, form: FormData): Promise<FormState> {
+  const password = field(form, "password");
+  if (password !== field(form, "confirm")) return { error: "The two passwords don't match." };
+  const companyName = field(form, "companyName").trim();
+  const name = field(form, "name").trim();
+  if (companyName.length < 2) return { error: "Enter your company's name." };
+  if (!name) return { error: "Enter your name." };
+  const res = await apiPost(
+    "/auth/register",
+    {
+      setupToken: field(form, "token"),
+      companyName,
+      name,
+      password,
+      context: await requestContext(),
+    },
+    ChallengeResponse,
+  );
+  if (!res.ok) {
+    return {
+      error:
+        res.error === "setup_invalid"
+          ? "This registration link is invalid, has expired or was already used. Ask Ulix Digital for a new one."
+          : message(res.error),
+    };
+  }
   return saveChallenge(res.data);
 }
 

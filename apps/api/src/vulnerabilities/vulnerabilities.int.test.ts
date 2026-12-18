@@ -251,6 +251,19 @@ describe.runIf(TEST_DATABASE_URL)("vulnerability scanning (Postgres)", () => {
     expect(await db.vulnerabilityFinding.count()).toBe(2);
   });
 
+  it("never matches a custom site, and resolves findings it had as a WordPress site (A231)", async () => {
+    const admin = await make("ADMIN");
+    const { siteId, environmentId } = await siteWithInventory(admin.token, [
+      item("akismet", "4.1"),
+    ]);
+    await syncVulnerabilities(deps, { userId: admin.user.id, ip: null });
+    expect(await db.vulnerabilityFinding.count({ where: { resolvedAt: null } })).toBeGreaterThan(0);
+
+    await db.site.update({ where: { id: siteId }, data: { platform: "CUSTOM" } });
+    expect(await rematchEnvironment(db, environmentId, NOW)).toEqual([]);
+    expect(await db.vulnerabilityFinding.count({ where: { resolvedAt: null } })).toBe(0);
+  });
+
   it("records a failed sync with a plain reason and an audit row", async () => {
     const admin = await make("ADMIN");
     await siteWithInventory(admin.token, [item("akismet", "4.0")]);

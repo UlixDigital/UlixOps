@@ -1,5 +1,5 @@
 // On-demand site health checks (Build Order step 9, spec §6.6).
-import { randomUUID } from "node:crypto";
+import { claimEnvLock, releaseEnvLock } from "../sites/env-lock";
 import {
   buildHealthUrls,
   EnvKind,
@@ -14,11 +14,13 @@ import type { z } from "zod";
 import { raiseAlert } from "../alerts";
 import { audit } from "../audit";
 import type { Db } from "../db";
-import { Prisma, type Site, type SiteEnvironment, type SiteJob } from "../generated/prisma/client";
+import type { Site, SiteEnvironment, SiteJob } from "../generated/prisma/client";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
 import { readHealthSettings } from "./settings";
+import { findSiteForUser } from "../sites/access";
+import { sshTargetOf } from "../sites/ssh-target";
 
 const HEALTH_TIMEOUT_MS = 90_000;
 const MAX_OUTPUT = 20_000;
@@ -51,9 +53,8 @@ export function healthSiteRouter(deps: HealthDeps): Router {
     const kind = EnvKind.safeParse(String(req.params.kind ?? "").toUpperCase());
     const site =
       id.success && kind.success
-        ? await db.site.findUnique({
-            where: { id: id.data },
-            include: { environments: { where: { kind: kind.data } } },
+        ? await findSiteForUser(db, sessionOf(req).user, id.data, {
+            environments: { where: { kind: kind.data } },
           })
         : null;
     const env = site?.environments[0];
@@ -65,36 +66,16 @@ export function healthSiteRouter(deps: HealthDeps): Router {
   }
 
   async function claim(environmentId: string): Promise<string | null> {
-    const token = randomUUID();
-    const at = now();
-    try {
-      await db.siteEnvironmentLock.create({ data: { environmentId, token, lockedAt: at } });
-      return token;
-    } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002"))
-        throw error;
-    }
-    const taken = await db.siteEnvironmentLock.updateMany({
-      where: { environmentId, lockedAt: { lt: new Date(at.getTime() - SITE_JOB_STALE_MS) } },
-      data: { token, lockedAt: at },
-    });
-    return taken.count === 1 ? token : null;
+    return claimEnvLock(db, environmentId, now);
   }
 
   const release = (environmentId: string, token: string) =>
-    db.siteEnvironmentLock.deleteMany({ where: { environmentId, token } });
+    releaseEnvLock(db, environmentId, token);
 
   const pinned = (env: SiteEnvironment): env is SiteEnvironment & { hostKey: string } =>
     env.hostKey !== null;
 
-  const targetOf = (env: SiteEnvironment & { hostKey: string }) => ({
-    host: env.sshHost,
-    port: env.sshPort,
-    user: env.sshUser,
-    wpPath: env.wpPath,
-    credentialRef: env.credentialRef,
-    hostKey: env.hostKey,
-  });
+  const targetOf = (env: SiteEnvironment & { hostKey: string }) => sshTargetOf(env);
 
   const cap = (text: string) =>
     text.length > MAX_OUTPUT ? `${text.slice(0, MAX_OUTPUT)}… (truncated)` : text;
@@ -133,7 +114,7 @@ export function healthSiteRouter(deps: HealthDeps): Router {
       return;
     }
 
-    const settings = await readHealthSettings(db);
+    const settings = await readHealthSettings(db, site.orgId);
     let urls: string[];
     let fetchOrigin: string;
     try {

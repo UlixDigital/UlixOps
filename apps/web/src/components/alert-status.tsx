@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 const STYLE: Record<AlertStatus, { className: string; Icon: typeof Info }> = {
   INFO: { className: "bg-muted text-muted-foreground", Icon: Info },
   OPEN: { className: "bg-warning/10 text-warning", Icon: CircleDot },
-  ACKNOWLEDGED: { className: "bg-primary/10 text-primary", Icon: Hand },
+  ACKNOWLEDGED: { className: "bg-primary/10 text-link", Icon: Hand },
   RESOLVED: { className: "bg-muted text-foreground", Icon: Clock },
   VERIFIED: { className: "bg-success/10 text-success", Icon: CheckCircle2 },
   AUTO_CLEARED: { className: "bg-muted text-muted-foreground", Icon: RotateCcw },

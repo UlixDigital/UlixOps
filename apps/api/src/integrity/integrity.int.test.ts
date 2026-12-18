@@ -8,7 +8,13 @@ import {
 } from "@ulixops/shared";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData, TEST_DATABASE_URL, userWithSession } from "../../test/db";
+import {
+  asAppRole,
+  PLATFORM_ORG_ID,
+  resetData,
+  TEST_DATABASE_URL,
+  userWithSession,
+} from "../../test/db";
 import { createApp } from "../app";
 import { LoginGuard, MemoryCounter } from "../auth/limits";
 import { AuthService } from "../auth/service";
@@ -130,7 +136,7 @@ describe.runIf(TEST_DATABASE_URL)("file integrity (Postgres)", () => {
     notices = [];
     jobs = [];
     answer = async () => result();
-    await writeSchedule(db, DEFAULT_MALWARE_SCHEDULE, "test");
+    await writeSchedule(db, PLATFORM_ORG_ID, DEFAULT_MALWARE_SCHEDULE, "test");
   });
   afterAll(() => db.$disconnect());
 
@@ -227,15 +233,22 @@ describe.runIf(TEST_DATABASE_URL)("file integrity (Postgres)", () => {
       where: { siteId: off },
       data: { malwareAutoScan: false },
     });
-    expect((await nextDueIntegrityEnv(db, NOW))?.siteId).toBe(one);
+    expect((await nextDueIntegrityEnv(db, NOW, PLATFORM_ORG_ID))?.siteId).toBe(one);
     await dispatchIntegrity(deps);
     await lastIntegrityRun();
     expect(await db.integrityCheck.count()).toBe(1);
     // Checked today: nothing due until tomorrow.
-    expect(await nextDueIntegrityEnv(db, NOW)).toBeNull();
-    expect((await nextDueIntegrityEnv(db, new Date(NOW.getTime() + DAY)))?.siteId).toBe(one);
+    expect(await nextDueIntegrityEnv(db, NOW, PLATFORM_ORG_ID)).toBeNull();
+    expect(
+      (await nextDueIntegrityEnv(db, new Date(NOW.getTime() + DAY), PLATFORM_ORG_ID))?.siteId,
+    ).toBe(one);
 
-    await writeSchedule(db, { ...DEFAULT_MALWARE_SCHEDULE, integrityEnabled: false }, "test");
+    await writeSchedule(
+      db,
+      PLATFORM_ORG_ID,
+      { ...DEFAULT_MALWARE_SCHEDULE, integrityEnabled: false },
+      "test",
+    );
     await db.integrityCheck.deleteMany({});
     await dispatchIntegrity(deps);
     expect(await db.integrityCheck.count()).toBe(0);

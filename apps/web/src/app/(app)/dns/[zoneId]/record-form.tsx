@@ -11,6 +11,7 @@ import { ActionForm } from "@/components/action-form";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
+import { NO_PASSWORD_MANAGER } from "@/lib/no-password-manager";
 import { saveRecordAction } from "../actions";
 
 const TTLS = [
@@ -20,14 +21,6 @@ const TTLS = [
   { value: "14400", label: "4 hours" },
   { value: "86400", label: "1 day" },
 ];
-
-/** Not login fields: keep 1Password, LastPass and Bitwarden icons out of them. */
-const NO_PASSWORD_MANAGER = {
-  "data-1p-ignore": true,
-  "data-lpignore": "true",
-  "data-bwignore": true,
-  "data-form-type": "other",
-} as const;
 
 const HINTS: Record<string, string> = {
   A: "IPv4 address, e.g. 141.193.213.10 (WP Engine)",

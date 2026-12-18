@@ -1,6 +1,7 @@
 // Central PHP error log viewer (Phase 4 step 1, A159). Production sites' debug.log is read
 // every 6 hours (hourly tick) and on demand; the latest reading per environment is kept, and a
 // fatal error newer than the last one alerted on raises `php.fatal`.
+import { scheduledOrgWhere } from "../orgs/settings";
 import {
   DebugConstants,
   DebugLogJobResult,
@@ -19,6 +20,24 @@ import type { Db } from "../db";
 import { type PhpErrorLog, Prisma, type SiteEnvironment } from "../generated/prisma/client";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
+import { filesConnectionConfigured, filesTargetOf } from "../sites/files";
+import { sshTargetOf } from "../sites/ssh-target";
+
+/**
+ * Prefer the Files SFTP connection when configured (SWCP: Overview SSH opens SFTP then
+ * hangs with "No response from server"; Files SFTP works — A187).
+ * FTP/FTPS can't run WP-CLI, so those still use Overview SSH.
+ */
+function errorLogTargetOf(env: SiteEnvironment) {
+  const proto = env.filesSftpProtocol ?? "sftp";
+  if (filesConnectionConfigured(env) && proto === "sftp") {
+    return {
+      ...filesTargetOf(env),
+      ...(env.wpCliPhp ? { wpCliPhp: env.wpCliPhp } : {}),
+    };
+  }
+  return sshTargetOf(env);
+}
 
 export interface ErrorLogDeps {
   db: Db;
@@ -60,21 +79,16 @@ export async function readSiteErrorLog(
     if (actor.userId) await record(deps, env, actor, "failure", { detail: detail.slice(0, 200) });
     return row;
   };
-  if (!env.hostKey) return failed("The site's connection isn't tested (no pinned host key).");
+  const target = errorLogTargetOf(env);
+  if (!target.hostKey && !env.hostKey)
+    return failed("The site's connection isn't tested (no pinned host key).");
 
   let raw: unknown;
   try {
     raw = await deps.runner.run(
       {
         type: "site.errorlog",
-        target: {
-          host: env.sshHost,
-          port: env.sshPort,
-          user: env.sshUser,
-          wpPath: env.wpPath,
-          credentialRef: env.credentialRef,
-          hostKey: env.hostKey,
-        },
+        target,
         trim: prev?.managed === true,
       },
       JOB_TIMEOUT_MS,
@@ -160,6 +174,7 @@ export async function readSiteErrorLog(
         .join("\n"),
       severity: "warning",
       siteIds: [env.site.id],
+      staging: env.kind === "STAGING",
     });
     await audit(
       db,
@@ -222,7 +237,7 @@ export async function collectDueErrorLogs(deps: ErrorLogDeps): Promise<number> {
       where: {
         kind: "PRODUCTION",
         hostKey: { not: null },
-        site: { archived: false },
+        site: { archived: false, org: scheduledOrgWhere(deps.now()) },
         OR: [{ phpErrorLog: null }, { phpErrorLog: { readAt: { lt: before } } }],
       },
       include: { site: { select: { id: true, name: true } } },
@@ -314,20 +329,14 @@ export async function setLogging(
   actor: { userId: string | null; ip: string | null },
 ): Promise<LoggingOutcome> {
   const { db, now } = deps;
-  if (!env.hostKey) return { ok: false, error: "connection_untested" };
+  const target = errorLogTargetOf(env);
+  if (!target.hostKey && !env.hostKey) return { ok: false, error: "connection_untested" };
   const row = await db.phpErrorLog.findUnique({ where: { environmentId: env.id } });
   if (!enabled && !row?.managed) return { ok: false, error: "logging_not_managed" };
   const raw = await deps.runner.run(
     {
       type: "site.debuglog",
-      target: {
-        host: env.sshHost,
-        port: env.sshPort,
-        user: env.sshUser,
-        wpPath: env.wpPath,
-        credentialRef: env.credentialRef,
-        hostKey: env.hostKey,
-      },
+      target,
       action: enabled ? "enable" : "disable",
       siteUrl: env.url,
     },
@@ -398,8 +407,14 @@ export async function enableLoggingBulk(
   environmentIds: string[],
   requestedById: string,
 ): Promise<{ on: number; failed: number }> {
+  // Only the requester's company's sites, whatever the payload says (A199).
+  const requester = await deps.db.user.findUnique({
+    where: { id: requestedById },
+    select: { orgId: true },
+  });
+  if (!requester) return { on: 0, failed: 0 };
   const envs = await deps.db.siteEnvironment.findMany({
-    where: { id: { in: environmentIds }, site: { archived: false } },
+    where: { id: { in: environmentIds }, site: { archived: false, orgId: requester.orgId } },
     include: { site: { select: { id: true, name: true } } },
   });
   let on = 0;

@@ -18,6 +18,7 @@ import { DriveAuthError, DriveError, GoogleDrive } from "./drive";
 import { redact } from "./redact";
 import type { SshSession } from "./ssh";
 import { type Vault, VaultError } from "./vault";
+import { wpArgvOpts } from "./wp-cli";
 
 const DUMP_TIMEOUT_MS = 30 * 60_000;
 const ARCHIVE_TIMEOUT_MS = 5 * 60 * 60_000;
@@ -131,8 +132,9 @@ export async function runFullBackup(
 
     // 1. Database dump on the site.
     await report({ phase: "database", percent: 2, bytes: 0 }, true);
+    const wpOpts = await wpArgvOpts(session, target);
     const dump = await session.exec(
-      toArgv({ op: "db.export", file: dbFile }, { wpPath: target.wpPath }),
+      toArgv({ op: "db.export", file: dbFile }, wpOpts),
       DUMP_TIMEOUT_MS,
     );
     if (dump.exitCode !== 0)

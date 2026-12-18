@@ -20,6 +20,7 @@ const target = {
   user: "wp",
   wpPath: "/sites/shop",
   credentialRef: "SHOP_SSH_KEY",
+  vaultScope: "platform",
   hostKey: null,
 };
 

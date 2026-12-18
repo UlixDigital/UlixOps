@@ -9,9 +9,10 @@ import {
 } from "@ulixops/shared";
 import { decideApproval, requestApproval, selfApproveIfAllowed } from "../approvals/routes";
 import { Router } from "express";
+import { logBackgroundError } from "../background";
 import { z } from "zod";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
-import { activeSiteWhereForUser } from "../sites/access";
+import { type AccessUser, activeSiteWhereForUser, siteWhereForUser } from "../sites/access";
 import { callRunner } from "../sites/routes";
 import {
   type ErrorLogDeps,
@@ -61,11 +62,13 @@ export function errorLogRouter(deps: ErrorLogDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
+    const user = sessionOf(req).user;
+    // Ids outside the caller's company are treated like unknown ones: left out (A199).
     const envs = await db.siteEnvironment.findMany({
       where: {
         id: { in: body.data.environmentIds },
         hostKey: { not: null },
-        site: { archived: false },
+        site: activeSiteWhereForUser(user),
       },
       include: { site: { select: { name: true } } },
     });
@@ -73,14 +76,16 @@ export function errorLogRouter(deps: ErrorLogDeps): Router {
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const user = sessionOf(req).user;
     const ip = clientIpOf(req);
     const approvalDeps = {
       db,
       now: deps.now,
       notifier: deps.notifier,
-      onDebugLogBulkApproved: (ids: string[], requestedById: string) =>
-        void enableLoggingBulk(deps, ids, requestedById),
+      onDebugLogBulkApproved: (ids: string[], requestedById: string) => {
+        void enableLoggingBulk(deps, ids, requestedById).catch(
+          logBackgroundError("debuglog bulk enable"),
+        );
+      },
     };
     const asked = await requestApproval(
       db,
@@ -107,6 +112,7 @@ export function errorLogRouter(deps: ErrorLogDeps): Router {
           where: {
             action: "site.debuglog.bulk",
             status: "PENDING",
+            orgId: user.orgId,
             AND: [
               { payload: { path: ["siteId"], equals: "" } },
               { payload: { path: ["kind"], equals: "bulk" } },
@@ -142,18 +148,19 @@ export function siteErrorLogRouter(deps: ErrorLogDeps): Router {
   const { db } = deps;
   const router = Router();
 
-  const envOf = async (siteId: unknown, kind: unknown) => {
+  /** The site's environment of this kind, if the site is in the caller's scope. */
+  const envOf = async (user: AccessUser, siteId: unknown, kind: unknown) => {
     const id = RecordId.safeParse(siteId);
     const k = Kind.safeParse(kind ?? "production");
     if (!id.success || !k.success) return null;
-    return db.siteEnvironment.findUnique({
-      where: { siteId_kind: { siteId: id.data, kind: k.data } },
+    return db.siteEnvironment.findFirst({
+      where: { siteId: id.data, kind: k.data, site: siteWhereForUser(user) },
       include: { site: { select: { id: true, name: true, archived: true } }, phpErrorLog: true },
     });
   };
 
   router.get("/:id/php-errors", authorize("sites.view", deps), async (req, res) => {
-    const env = await envOf(req.params.id, req.query.kind);
+    const env = await envOf(sessionOf(req).user, req.params.id, req.query.kind);
     if (!env) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -165,7 +172,7 @@ export function siteErrorLogRouter(deps: ErrorLogDeps): Router {
     "/:id/environments/:kind/php-errors",
     authorize("sites.refresh", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -191,7 +198,7 @@ export function siteErrorLogRouter(deps: ErrorLogDeps): Router {
     "/:id/environments/:kind/debug-log",
     authorize("sites.manage", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       const body = SetLoggingRequest.safeParse(req.body);
       if (!env || !body.success) {
         res.status(env ? 400 : 404).json({ error: env ? "bad_request" : "not_found" });

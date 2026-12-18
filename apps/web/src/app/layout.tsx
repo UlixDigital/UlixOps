@@ -1,12 +1,12 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
-import { cookies } from "next/headers";
+import { Inter, Poppins } from "next/font/google";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
-import { parseTheme, THEME_COOKIE } from "@/lib/ui-prefs";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
+// Loading-overlay progress bar only (A244).
+const poppins = Poppins({ subsets: ["latin"], weight: ["500", "600"], variable: "--font-poppins" });
 
 export const metadata: Metadata = {
   title: "UlixOPS",
@@ -21,15 +21,14 @@ export const metadata: Metadata = {
 // Every page renders per request so the CSP nonce from src/proxy.ts reaches every script.
 export const dynamic = "force-dynamic";
 
-export default async function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
-  const theme = parseTheme((await cookies()).get(THEME_COOKIE)?.value);
+export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
   return (
     <html
       lang="en"
-      className={cn(inter.variable, theme !== "system" && theme)}
+      className={cn(inter.variable, poppins.variable, "dark")}
       suppressHydrationWarning
     >
-      <body className="font-sans antialiased">{children}</body>
+      <body className="font-mac antialiased">{children}</body>
     </html>
   );
 }

@@ -12,7 +12,7 @@ Owned by an Admin and reviewed every quarter:
    - WP Engine User Portal login for an Admin, with its 2FA recovery codes.
    - The **backup encryption key** (64 hex characters, A145) and the ulixdevs@gmail.com login with its 2FA recovery codes. The weekly site backups on that Google Drive can only be opened with this key.
 2. **Site access sheet** (printed, in the kit): for each site, the WP Engine install/environment name, the SSH host and user, and the WordPress path.
-3. **Hub and vault database backups:** encrypted daily, stored off the VPS, with the decryption key in the kit. UlixOps's own SSH keys live only in the vault; break-glass uses the emergency key above, not those. On the VPS, schedule `scripts/backup-hub-db.sh` (needs `DATABASE_URL`, `HUB_BACKUP_DIR`, `HUB_BACKUP_PASSPHRASE`) via cron; copy dumps off-box.
+3. **Hub and vault database backups:** encrypted daily, stored off the VPS, with the decryption key in the kit. UlixOps's own SSH keys live only in the vault; break-glass uses the emergency key above, not those. Run `scripts/backup-hub-remote.sh` (needs `DEPLOY_HOST`, `HUB_BACKUP_DIR`, `HUB_BACKUP_PASSPHRASE`) **from your laptop**, not on the VPS: it streams `pg_dump` of both the hub and the vault database over SSH straight into encryption on your machine, so nothing is written on the server (A212, A230). Schedule it daily with cron or a systemd timer on a machine that is on; keep the passphrase in the kit. `scripts/backup-hub-db.sh` is the older single-database version that needs a tunnel.
 
 ## Procedure
 
@@ -39,7 +39,7 @@ Owned by an Admin and reviewed every quarter:
 
 ## Hub SSH (ops, not site break-glass)
 
-Live hub (AWS): `ssh -i ~/.ssh/ulixops_deploy_ed25519 -o IdentitiesOnly=yes ulixops@18.218.128.255`. App + env: `~/ulixops`, `~/ulixops.env`. See docs/DEPLOY.md and CLAUDE.md.
+Live hub (AWS): `ssh -i ~/.ssh/ulixops_deploy_ed25519 -o IdentitiesOnly=yes ulixops@3.19.16.101`. App + env: `~/ulixops`, `~/ulixops.env`. See docs/DEPLOY.md and CLAUDE.md.
 
 ## Restoring the hub itself
 

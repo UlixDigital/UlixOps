@@ -1,7 +1,4 @@
 // Delete an inactive plugin or theme (A137): snapshot first, then delete, then re-read.
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import type { RunnerJob } from "@ulixops/shared";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -40,7 +37,6 @@ describe.runIf(TEST_DATABASE_URL)("delete plugin / theme (Postgres)", () => {
     },
   };
   let store: SnapshotStore;
-  let storeDir = "";
   let app: ReturnType<typeof createApp>;
   const auth = new AuthService({
     db,
@@ -57,8 +53,7 @@ describe.runIf(TEST_DATABASE_URL)("delete plugin / theme (Postgres)", () => {
   beforeEach(async () => {
     await resetData(ownerUrl);
     jobs = [];
-    storeDir = await mkdtemp(path.join(tmpdir(), "ulixops-del-"));
-    store = new SnapshotStore(storeDir);
+    store = new SnapshotStore(runner);
     app = createApp({
       auth,
       db,
@@ -119,9 +114,6 @@ describe.runIf(TEST_DATABASE_URL)("delete plugin / theme (Postgres)", () => {
   }
 
   const snapshotOk = async (job: Extract<RunnerJob, { type: "site.snapshot" }>) => {
-    const file = path.join(storeDir, store.locationFor(job.backupId));
-    await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, Buffer.from("x"), { flag: "wx" });
     return {
       hostKeyMismatch: false,
       ok: true,
@@ -130,7 +122,7 @@ describe.runIf(TEST_DATABASE_URL)("delete plugin / theme (Postgres)", () => {
       includesDb: false,
       sha256: "d".repeat(64),
       sizeBytes: 1,
-      location: store.locationFor(job.backupId),
+      location: `drive:file${job.backupId}`,
       detail: "snap",
       durationMs: 1,
     };

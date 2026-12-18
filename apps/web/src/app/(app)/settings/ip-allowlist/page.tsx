@@ -1,3 +1,4 @@
+import { ComingSoon } from "@/components/coming-soon";
 import { SettingsView } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,6 +13,7 @@ export const metadata: Metadata = { title: "IP allowlist · UlixOps" };
 export default async function IpAllowlistPage() {
   const res = await apiGet("/settings", SettingsView, await apiAuth());
   if (!res.ok) return <Notice tone="error">Settings couldn't be loaded. Refresh the page.</Notice>;
+  if (!res.data.platform) return <ComingSoon what="The IP allowlist" />;
   const { ipAllowlist, envAllowedIps, currentIp } = res.data;
   const text = ipAllowlist.entries
     .map((e) => (e.label ? `${e.cidr}  ${e.label}` : e.cidr))

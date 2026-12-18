@@ -3,6 +3,7 @@
 // matches each environment's inventory against them with the functions below.
 import { z } from "zod";
 import { CLOUDFLARE_TOKEN_REF } from "./dns";
+import { JIRA_CONFIG_REF, SMTP_CONFIG_REF, WPENGINE_CONFIG_REF } from "./integrations";
 import {
   BACKUP_KEY_REF,
   DRIVE_CLIENT_ID_REF,
@@ -75,6 +76,9 @@ export const VULN_FEED_URL =
 /** Vault secret holding the Wordfence Intelligence API key (a name, never the key). */
 export const WORDFENCE_KEY_REF = "WORDFENCE_API_KEY";
 
+/** Vault secret holding Ulix Digital's Stripe secret key (A204); only the runner reads it. */
+export const STRIPE_KEY_REF = "STRIPE_SECRET_KEY";
+
 /**
  * Integration keys kept in the vault next to the SSH keys, set from Settings → Credentials.
  * (The Wordfence CLI licence of A139 was dropped when Wordfence discontinued the CLI, A140.)
@@ -85,6 +89,10 @@ export const API_KEY_NAMES = [
   DRIVE_CLIENT_SECRET_REF,
   BACKUP_KEY_REF,
   CLOUDFLARE_TOKEN_REF,
+  STRIPE_KEY_REF,
+  JIRA_CONFIG_REF,
+  SMTP_CONFIG_REF,
+  WPENGINE_CONFIG_REF,
 ] as const;
 
 /** Secrets kept next to the SSH keys that are not SSH keys: hidden there and reserved. */

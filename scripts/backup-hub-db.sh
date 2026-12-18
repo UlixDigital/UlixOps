@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
 # Encrypted daily backup of the UlixOps Postgres database (SPEC §5 break-glass, A93).
-# Run from cron on the VPS (see docs/BREAK-GLASS.md). Never prints secrets.
+# The hub must never keep backups on its own server (owner rule, A212): run this from a machine
+# that is NOT the hub host (a laptop/office machine reaching the database over an SSH tunnel) and
+# keep HUB_BACKUP_DIR on that machine or on the connected drive. Never prints secrets.
 set -euo pipefail
 
+# Refuse on the hub server itself (it has ~/ulixops.env and the production compose stack).
+if [ -f "${HOME}/ulixops.env" ] && [ "${HUB_BACKUP_ALLOW_ON_HUB:-}" != "i-know-this-keeps-a-copy-on-the-hub" ]; then
+  echo "refusing: this looks like the hub server; the hub must not keep backups on its own disk (A212)." >&2
+  echo "Run it from another machine (see docs/BREAK-GLASS.md)." >&2
+  exit 1
+fi
+
 : "${DATABASE_URL:?DATABASE_URL is required}"
-: "${HUB_BACKUP_DIR:?HUB_BACKUP_DIR is required (e.g. /var/backups/ulixops)}"
+: "${HUB_BACKUP_DIR:?HUB_BACKUP_DIR is required (a folder on the machine you run this from, not the hub)}"
 : "${HUB_BACKUP_PASSPHRASE:?HUB_BACKUP_PASSPHRASE is required}"
 
 mkdir -p "$HUB_BACKUP_DIR"

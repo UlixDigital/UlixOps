@@ -68,6 +68,12 @@ export function UploadForm() {
   const tooBig = file !== null && file.size > MAX_PLUGIN_ZIP_BYTES;
   const result = state.result;
 
+  /** A new file always starts clean: an old check result must not sit under another file name. */
+  function chooseFile(next: File | null) {
+    setFile(next);
+    setState({});
+  }
+
   async function onCheck(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file || tooBig || checking) return;
@@ -83,7 +89,7 @@ export function UploadForm() {
     const dropped = event.dataTransfer.files;
     if (input.current && dropped.length > 0) {
       input.current.files = dropped;
-      setFile(dropped[0] ?? null);
+      chooseFile(dropped[0] ?? null);
     }
   }
 
@@ -126,7 +132,7 @@ export function UploadForm() {
             accept=".zip,application/zip"
             required
             className="sr-only"
-            onChange={(event) => setFile(event.currentTarget.files?.[0] ?? null)}
+            onChange={(event) => chooseFile(event.currentTarget.files?.[0] ?? null)}
           />
         </label>
         {tooBig && (

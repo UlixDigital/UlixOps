@@ -50,12 +50,17 @@ export async function apiPost<S extends z.ZodType>(
 export async function apiGet<S extends z.ZodType>(
   path: string,
   schema: S,
-  auth: { sessionToken: string; ip: string },
+  auth: { sessionToken: string; ip: string; passive?: boolean | undefined },
   options: ApiOptions = {},
 ): Promise<ApiResult<z.output<S>>> {
   try {
     const res = await fetch(new URL(path, API_URL), {
-      headers: { authorization: `Bearer ${auth.sessionToken}`, "x-ulix-client-ip": auth.ip },
+      headers: {
+        authorization: `Bearer ${auth.sessionToken}`,
+        "x-ulix-client-ip": auth.ip,
+        // Background polls must not extend the idle timeout (A225).
+        ...(auth.passive ? { "x-ulix-passive": "1" } : {}),
+      },
       cache: "no-store",
       signal: AbortSignal.timeout(options.timeoutMs ?? 5000),
     });
@@ -135,5 +140,50 @@ export async function apiHealthy(): Promise<boolean> {
     return res.ok;
   } catch {
     return false;
+  }
+}
+
+/** Raw bytes from the internal API (profile pictures). Null when missing or on any failure. */
+export async function apiGetBytes(
+  path: string,
+  auth: { sessionToken: string; ip: string },
+): Promise<{ bytes: ArrayBuffer; type: string } | null> {
+  try {
+    const res = await fetch(new URL(path, API_URL), {
+      headers: { authorization: `Bearer ${auth.sessionToken}`, "x-ulix-client-ip": auth.ip },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    return { bytes: await res.arrayBuffer(), type: res.headers.get("content-type") ?? "" };
+  } catch {
+    return null;
+  }
+}
+
+/** PUTs raw bytes (a profile picture); the API checks what they really are. */
+export async function apiPutBytes<S extends z.ZodType>(
+  path: string,
+  bytes: ArrayBuffer,
+  type: string,
+  schema: S,
+  auth: { sessionToken: string; ip: string },
+): Promise<ApiResult<z.output<S>>> {
+  try {
+    const res = await fetch(new URL(path, API_URL), {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${auth.sessionToken}`,
+        "x-ulix-client-ip": auth.ip,
+        "content-type": type,
+      },
+      body: bytes,
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const json: unknown = await res.json().catch(() => null);
+    return parseResult(res, json, schema);
+  } catch {
+    return { ok: false, error: "bad_request" };
   }
 }

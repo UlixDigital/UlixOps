@@ -1,6 +1,6 @@
 // Security → File integrity (Phase 2 step 4, A144): every site's last check against the
 // official WordPress.org files.
-import { can, IntegrityOverview } from "@ulixops/shared";
+import { IntegrityOverview, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { LiveRefresh } from "@/app/(app)/deployments/[id]/live-refresh";
@@ -82,7 +82,7 @@ export default async function IntegrityPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <IntegritySitesTable rows={sites} canCheck={can(user.role, "sites.refresh")} />
+          <IntegritySitesTable rows={sites} canCheck={canUser(user, "sites.refresh")} />
         </CardContent>
       </Card>
 

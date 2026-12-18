@@ -8,6 +8,7 @@ const target = {
   user: "wpdev",
   wpPath: "/var/www/html",
   credentialRef: "SSH_KEY_TEST",
+  vaultScope: "platform",
   hostKey: null,
 };
 

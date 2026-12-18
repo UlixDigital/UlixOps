@@ -177,7 +177,8 @@ describe.runIf(TEST_DATABASE_URL)("Super Admin self-approval (Postgres)", () => 
     await as(admin.token)
       .post("/users", { email: "new@example.test", role: "SUPER_ADMIN" })
       .expect(400);
-    await as(admin.token).patch(`/users/${second.user.id}`, { role: "SUPER_ADMIN" }).expect(400);
+    // A172: a regular Admin gets "forbidden" (it used to be a plain bad request).
+    await as(admin.token).patch(`/users/${second.user.id}`, { role: "SUPER_ADMIN" }).expect(403);
 
     await as(admin.token).patch(`/users/${boss.user.id}`, { active: false }).expect(403);
     await as(admin.token).patch(`/users/${boss.user.id}`, { role: "VIEWER" }).expect(403);

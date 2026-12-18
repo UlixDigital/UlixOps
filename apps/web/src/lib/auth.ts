@@ -46,16 +46,21 @@ export type SessionState =
   | { status: "expired"; reason: "idle" | "expired" }
   | { status: "none" };
 
-/** Checks the session cookie with the API (once per request). */
-export const readSession = cache(async (): Promise<SessionState> => {
+async function checkSession(passive: boolean): Promise<SessionState> {
   const token = (await cookies()).get(COOKIES.session)?.value;
   if (!token || !Token.safeParse(token).success) return { status: "none" };
-  const res = await apiPost("/auth/session", { sessionToken: token }, SessionInfo);
+  const res = await apiPost("/auth/session", { sessionToken: token, passive }, SessionInfo);
   if (res.ok) return { status: "valid", session: res.data };
   if (res.error === "session_expired_idle") return { status: "expired", reason: "idle" };
   if (res.error === "session_expired_absolute") return { status: "expired", reason: "expired" };
   return { status: "none" };
-});
+}
+
+/** Checks the session cookie with the API (once per request). */
+export const readSession = cache((): Promise<SessionState> => checkSession(false));
+
+/** Same check for background polls: still enforces expiry, but never extends the idle timer. */
+export const readSessionPassive = cache((): Promise<SessionState> => checkSession(true));
 
 export async function requireSession(): Promise<SessionInfo> {
   const state = await readSession();
@@ -69,7 +74,9 @@ export async function challengeToken(): Promise<string | undefined> {
 }
 
 /** Credentials for API calls made on behalf of the signed-in user (server components). */
-export async function apiAuth(): Promise<{ sessionToken: string; ip: string }> {
+export async function apiAuth(
+  options: { passive?: boolean } = {},
+): Promise<{ sessionToken: string; ip: string; passive?: boolean }> {
   const sessionToken = (await cookies()).get(COOKIES.session)?.value ?? "";
-  return { sessionToken, ip: clientIpFrom(await headers()) };
+  return { sessionToken, ip: clientIpFrom(await headers()), passive: options.passive };
 }

@@ -14,7 +14,31 @@ const MESSAGES: Partial<Record<AuthErrorCode, string>> = {
   session_expired_idle: "Your session ended after 30 minutes without activity. Sign in again.",
   session_expired_absolute: "Your session reached its 12-hour limit. Sign in again.",
   url_taken: "Another site already uses that production URL.",
+  ip_not_allowed:
+    "Your Ulix Digital account can't be used from this network. Connect from an allowed network.",
+  site_limit_reached:
+    "Your plan's website limit is reached. Upgrade your plan, or archive a site first.",
+  company_suspended:
+    "Your company's account is suspended, so nothing can be changed. Contact Ulix Digital.",
+  already_registered: "This company has already registered, so it doesn't need a new invite link.",
+  not_suspended: "This company isn't suspended.",
+  billing_not_configured:
+    "Online payment isn't set up yet. Contact Ulix Digital to choose your plan.",
+  billing_failed: "Stripe couldn't complete that. Try again in a minute.",
+  already_subscribed: "Your company already has a plan. Change it below instead.",
+  not_subscribed: "Your company doesn't have a plan yet. Choose one first.",
+  too_many_sites:
+    "That plan allows fewer websites than you have now. Archive some sites first, or choose a bigger plan.",
+  custom_plan: "Your company has a custom plan. Contact Ulix Digital to change it.",
+  same_plan: "Your company is already on that plan.",
+  not_registered:
+    "That Owner has not finished signing up yet. Send the company invite link again instead.",
+  host_not_allowed:
+    "That host or web address points at a private or internal network. Use your site's public address.",
   name_taken: "The vault already has a key with that name. Choose another name.",
+  credential_in_use:
+    "That key is still used by a site. Switch the site to another key first, then remove it.",
+  custom_site: "This is a custom site, so WordPress inventory and updates are not used.",
   already_pending:
     "That change is already waiting on Approvals. Open Approvals to approve or reject it (a Super Admin can approve their own).",
   already_enabled: "Scheduled updates are already on for the chosen sites.",
@@ -24,9 +48,19 @@ const MESSAGES: Partial<Record<AuthErrorCode, string>> = {
   runner_failed: "The runner couldn't finish that. Try again, or check the runner logs.",
   out_of_date: "The site changed after this was requested, so the request was closed. Ask again.",
   own_request: "You made this request, so another Admin must decide it.",
+  jira_not_available:
+    "Jira isn't set up for this alert. Add the Jira connection under Settings → Credentials first.",
+  jira_failed:
+    "Jira didn't accept that (or couldn't be reached). Nothing was lost: try again in a minute, or check the Jira connection under Settings → Credentials.",
+  jira_has_ticket: "This alert already has a Jira ticket.",
+  jira_no_such_task:
+    "Jira has no ticket with that key (or the Jira connection can't see it). Check the key, for example ULXS-1385.",
+  jira_busy: "A Jira task is already being opened for this alert. Wait a moment and refresh.",
   already_decided: "Someone already decided this request.",
   connection_untested:
     "Run Test connection first: UlixOps only runs commands once the server's host key is pinned.",
+  connection_required:
+    "Save a Files connection first (FileZilla-style host, port, logon type, user, and password or key).",
   approval_required:
     "This key change needs a second Admin's approval first, or the approval has expired or was already used. Request it again.",
   invalid_key:
@@ -75,7 +109,8 @@ const MESSAGES: Partial<Record<AuthErrorCode, string>> = {
   site_busy: "Another command is still running on this environment. Wait for it, then try again.",
   site_archived: "This site is archived. Restore it before running commands on it.",
   no_snapshot: "There is no quick snapshot to roll back to yet. Take one before an update.",
-  snapshot_missing: "That snapshot's file is gone from the store. It may have expired.",
+  snapshot_missing:
+    "That snapshot is no longer on Google Drive (it may have expired, or it was saved before snapshots moved to Drive).",
   plugin_not_in_inventory: "Refresh the inventory first so UlixOps knows that plugin is installed.",
   theme_not_in_inventory: "Refresh the inventory first so UlixOps knows that theme is installed.",
   no_update_available: "No update is available for that plugin on this site.",

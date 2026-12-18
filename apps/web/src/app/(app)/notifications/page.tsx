@@ -1,13 +1,13 @@
 // Spec screen 19: in-app alert centre.
 import {
   ALERT_RESOLUTION_LABELS,
-  can,
   FIX_ACTION_LABELS,
   isClientViewer,
   NotificationList,
   NOTIFICATION_EVENT_LABELS,
   type NotificationEvent,
   type NotificationView,
+  canUser,
 } from "@ulixops/shared";
 import Link from "next/link";
 import type { Metadata } from "next";
@@ -20,7 +20,8 @@ import { formatUtc, timeAgo } from "@/lib/format";
 import { AlertStatusBadge, SEVERITY_BADGE } from "@/components/alert-status";
 import { cn } from "@/lib/utils";
 import { MarkAllRead, MarkReadButton } from "./actions-ui";
-import { MarkSeenOnView, ResolveAlertDialog, TakeAlertButton } from "./followup-ui";
+import { MarkSeenOnView } from "./followup-ui";
+import { buttonVariants } from "@/components/ui/button";
 
 export const metadata: Metadata = { title: "Notifications · UlixOps" };
 
@@ -29,6 +30,7 @@ function FollowupLine({ n }: { n: NotificationView }) {
   const a = n.alert;
   if (!a?.actionable) return null;
   const parts: string[] = [];
+  if (a.jiraKey) parts.push(`Jira task ${a.jiraKey} open`);
   if (a.occurrences > 1) parts.push(`reported ${a.occurrences} times`);
   if (a.status === "ACKNOWLEDGED" && a.ownerName)
     parts.push(a.ownerIsMe ? "you're on it" : `${a.ownerName} is on it`);
@@ -37,7 +39,7 @@ function FollowupLine({ n }: { n: NotificationView }) {
       `${a.resolution ? ALERT_RESOLUTION_LABELS[a.resolution] : "Fixed"} by ${a.resolvedByName}${a.fixAction ? `: ${FIX_ACTION_LABELS[a.fixAction].toLowerCase()}` : ""}`,
     );
   else if (a.status === "VERIFIED") parts.push("Fixed · confirmed by UlixOps");
-  else if (a.status === "AUTO_CLEARED") parts.push("Problem gone · closed automatically");
+  else if (a.status === "AUTO_CLEARED") parts.push("Cleared by system · problem went away");
   if (a.status === "RESOLVED")
     parts.push(a.autoVerify ? "UlixOps re-checks it" : "waiting for a Super Admin to confirm");
   return (
@@ -58,35 +60,54 @@ function FollowupLine({ n }: { n: NotificationView }) {
   );
 }
 
-function FollowupActions({ n }: { n: NotificationView }) {
+/**
+ * Issues are handled on Alert follow-up (take it, report the fix, Jira), not here: this page
+ * only points there. Approvals open the Approvals page.
+ */
+function IssueLink({ n, canTrack }: { n: NotificationView; canTrack: boolean }) {
   const a = n.alert;
-  if (!a?.actionable || (a.status !== "OPEN" && a.status !== "ACKNOWLEDGED")) return null;
-  if (n.kind === "approval.requested")
+  if (!a?.actionable) return null;
+  if (n.kind === "approval.requested" && (a.status === "OPEN" || a.status === "ACKNOWLEDGED"))
     return (
-      <Link
-        href="/approvals"
-        className="inline-flex h-8 items-center rounded-md border px-3 text-sm font-medium hover:bg-accent"
-      >
+      <Link href="/approvals" className={buttonVariants({ variant: "outline", size: "sm" })}>
         Decide
       </Link>
     );
+  if (!canTrack) return null;
   return (
-    <>
-      {!a.ownerIsMe && <TakeAlertButton alertId={a.id} takeOver={a.status === "ACKNOWLEDGED"} />}
-      <ResolveAlertDialog alertId={a.id} title={n.title} autoVerify={a.autoVerify} />
-    </>
+    <Link
+      href={`/follow-up/${a.id}`}
+      className={buttonVariants({ variant: "outline", size: "sm" })}
+    >
+      Open in Alert follow-up
+    </Link>
   );
 }
 
-export default async function NotificationsPage() {
+export default async function NotificationsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { user } = await requireSession();
-  if (!can(user.role, "notifications.view") || isClientViewer(user.role))
+  if (!canUser(user, "notifications.view") || isClientViewer(user.role))
     return <NoAccess role={user.role} what="notifications" />;
   const res = await apiGet("/notifications?limit=50", NotificationList, await apiAuth());
   if (!res.ok)
     return <Notice tone="error">Notifications couldn&apos;t be loaded. Refresh the page.</Notice>;
   const { notifications, unreadCount } = res.data;
   const unseen = notifications.filter((n) => !n.seenAt).map((n) => n.id);
+  const canTrack = canUser(user, "alerts.track");
+  const isIssue = (n: NotificationView) => n.alert?.actionable === true;
+  const issues = notifications.filter(isIssue);
+  const updates = notifications.filter((n) => !isIssue(n));
+  const tab = (await searchParams).tab === "updates" ? "updates" : "issues";
+  const shown = tab === "issues" ? issues : updates;
+  const unreadIn = (list: NotificationView[]) => list.filter((n) => !n.readAt).length;
+  const tabs = [
+    { key: "issues", label: "Issues", count: issues.length, unread: unreadIn(issues) },
+    { key: "updates", label: "Updates", count: updates.length, unread: unreadIn(updates) },
+  ] as const;
 
   return (
     <div className="grid gap-6">
@@ -103,19 +124,48 @@ export default async function NotificationsPage() {
         {unreadCount > 0 && <MarkAllRead />}
       </div>
 
-      {notifications.length === 0 ? (
+      <nav aria-label="Notification type" className="flex flex-wrap items-center gap-2">
+        {tabs.map((t) => (
+          <Link
+            key={t.key}
+            href={t.key === "issues" ? "/notifications" : "/notifications?tab=updates"}
+            aria-current={t.key === tab ? "page" : undefined}
+            className={buttonVariants({
+              variant: t.key === tab ? "default" : "outline",
+              size: "sm",
+            })}
+          >
+            {t.label}
+            <span className="tabular-nums opacity-80">
+              {t.count}
+              {t.unread > 0 ? ` · ${t.unread} unread` : ""}
+            </span>
+          </Link>
+        ))}
+        <span className="text-xs text-muted-foreground">
+          {tab === "issues"
+            ? "Problems that need someone to act. Handle them in Alert follow-up."
+            : "Information only: nothing to do."}
+        </span>
+      </nav>
+
+      {shown.length === 0 ? (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">All quiet</CardTitle>
+            <CardTitle className="text-base">
+              {tab === "issues" ? "No issues" : "No updates"}
+            </CardTitle>
             <CardDescription>
-              Deployment, approval and security alerts will show up here. Admins can choose which
-              events also go to email and Slack in Settings.
+              {tab === "issues"
+                ? "Problems that need action will show up here."
+                : "Deployments, recoveries and other information will show up here."}{" "}
+              Admins can choose which events also go to email and Jira in Settings.
             </CardDescription>
           </CardHeader>
         </Card>
       ) : (
         <ul className="divide-y rounded-lg border">
-          {notifications.map((n) => (
+          {shown.map((n) => (
             <li
               key={n.id}
               id={`n-${n.id}`}
@@ -143,7 +193,7 @@ export default async function NotificationsPage() {
                   >
                     {n.severity}
                   </span>
-                  <FollowupActions n={n} />
+                  <IssueLink n={n} canTrack={canTrack} />
                   {!n.readAt && <MarkReadButton id={n.id} />}
                 </div>
               </div>

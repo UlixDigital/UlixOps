@@ -1,21 +1,25 @@
 // Alert follow-up (A158, Super Admin only): who saw each alert, who took and fixed it, and
 // whether the fix held according to the next check or a Super Admin.
-import { ALERT_STATUS_LABELS, AlertTrackingReport, type AlertRow, can } from "@ulixops/shared";
+import { ALERT_STATUS_LABELS, AlertTrackingReport, type AlertRow, canUser } from "@ulixops/shared";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { AlertStatusBadge, formatDuration, SEVERITY_BADGE } from "@/components/alert-status";
 import { NoAccess } from "@/components/no-access";
+import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { ROLE_LABELS, formatUtc, timeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { JiraTag } from "@/components/jira-link";
 import { DailyChart, FunnelChart, Meter } from "./charts";
 
 export const metadata: Metadata = { title: "Alert follow-up · UlixOps" };
 
 const PERIODS = [7, 30, 90] as const;
+const PAGE_SIZE = 10;
 
 function AlertTable({
   rows,
@@ -29,20 +33,22 @@ function AlertTable({
   if (rows.length === 0) return <p className="text-sm text-muted-foreground">{empty}</p>;
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-sm">
+      <table className="stack-table w-full text-sm">
         <thead>
           <tr className="border-b text-left text-xs text-muted-foreground">
             <th className="py-2 pr-3 font-medium">Alert</th>
             <th className="py-2 pr-3 font-medium">Status</th>
             <th className="py-2 pr-3 font-medium">{closed ? "Fixed by" : "Owner"}</th>
             <th className="py-2 pr-3 font-medium">Seen by</th>
+            <th className="py-2 pr-3 font-medium">Jira</th>
+            <th className="py-2 pr-3 font-medium">Jira</th>
             <th className="py-2 font-medium">{closed ? "Closed" : "Open for"}</th>
           </tr>
         </thead>
         <tbody className="divide-y">
           {rows.map((r) => (
             <tr key={r.id} className="align-top">
-              <td className="max-w-[22rem] py-2 pr-3">
+              <td data-primary className="max-w-[22rem] py-2 pr-3">
                 <div className="flex items-start gap-2">
                   <span
                     className={cn(
@@ -70,20 +76,24 @@ function AlertTable({
                   </div>
                 </div>
               </td>
-              <td className="py-2 pr-3">
+              <td data-label="Status" className="py-2 pr-3">
                 <AlertStatusBadge status={r.status} />
               </td>
-              <td className="py-2 pr-3 text-xs">
+              <td data-label={closed ? "Fixed by" : "Owner"} className="py-2 pr-3 text-xs">
                 {closed
-                  ? (r.resolvedByName ?? (r.status === "AUTO_CLEARED" ? "Nobody (cleared)" : "—"))
+                  ? (r.resolvedByName ?? (r.status === "AUTO_CLEARED" ? "System (cleared)" : "—"))
                   : (r.ownerName ?? <span className="text-warning">Nobody yet</span>)}
               </td>
-              <td className="py-2 pr-3 text-xs tabular-nums">
+              <td data-label="Seen by" className="py-2 pr-3 text-xs tabular-nums">
                 <span className={cn(r.seenBy === 0 && "font-medium text-destructive")}>
                   {r.seenBy} of {r.recipients}
                 </span>
               </td>
+              <td data-label="Jira" className="py-2 pr-3">
+                <JiraTag jira={r.jira} />
+              </td>
               <td
+                data-label={closed ? "Closed" : "Open for"}
                 className="py-2 text-xs whitespace-nowrap"
                 title={formatUtc(closed ? r.closedAt : r.firstRaisedAt)}
               >
@@ -99,13 +109,76 @@ function AlertTable({
   );
 }
 
+function Pager({
+  label,
+  page,
+  pages,
+  from,
+  size,
+  total,
+  hrefFor,
+}: {
+  label: string;
+  page: number;
+  pages: number;
+  from: number;
+  size: number;
+  total: number;
+  hrefFor: (page: number) => string;
+}) {
+  if (total <= size) return null;
+  const disabled = buttonVariants({
+    variant: "outline",
+    size: "sm",
+    className: "pointer-events-none opacity-50",
+  });
+  const enabled = buttonVariants({ variant: "outline", size: "sm" });
+  return (
+    <nav
+      aria-label={label}
+      className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm"
+    >
+      <span className="text-muted-foreground tabular-nums">
+        {from + 1}–{Math.min(from + size, total)} of {total}
+      </span>
+      <span className="flex items-center gap-2">
+        {page > 1 ? (
+          <Link href={hrefFor(page - 1)} className={enabled}>
+            <ChevronLeft aria-hidden className="size-4" />
+            Previous
+          </Link>
+        ) : (
+          <span aria-disabled className={disabled}>
+            <ChevronLeft aria-hidden className="size-4" />
+            Previous
+          </span>
+        )}
+        <span className="text-muted-foreground tabular-nums">
+          Page {page} of {pages}
+        </span>
+        {page < pages ? (
+          <Link href={hrefFor(page + 1)} className={enabled}>
+            Next
+            <ChevronRight aria-hidden className="size-4" />
+          </Link>
+        ) : (
+          <span aria-disabled className={disabled}>
+            Next
+            <ChevronRight aria-hidden className="size-4" />
+          </span>
+        )}
+      </span>
+    </nav>
+  );
+}
+
 export default async function FollowUpPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { user } = await requireSession();
-  if (!can(user.role, "alerts.track")) return <NoAccess role={user.role} what="alert follow-up" />;
+  if (!canUser(user, "alerts.track")) return <NoAccess role={user.role} what="alert follow-up" />;
   const params = await searchParams;
   const days = PERIODS.find((p) => String(p) === params.days) ?? 30;
   const res = await apiGet(`/alert-tracking?days=${days}`, AlertTrackingReport, await apiAuth(), {
@@ -118,7 +191,21 @@ export default async function FollowUpPage({
   const r = res.data;
   const t = r.totals;
   const awaiting = r.open.filter((a) => a.status === "RESOLVED");
-  const open = r.open.filter((a) => a.status !== "RESOLVED");
+  const inProgress = r.open.filter((a) => a.status === "ACKNOWLEDGED");
+  const open = r.open.filter((a) => a.status === "OPEN");
+  const pageParam = (key: string) =>
+    Math.max(1, Number.parseInt(typeof params[key] === "string" ? params[key] : "1", 10) || 1);
+  const openPages = Math.max(1, Math.ceil(open.length / PAGE_SIZE));
+  const openPage = Math.min(openPages, pageParam("page"));
+  const openFrom = (openPage - 1) * PAGE_SIZE;
+  const closedPages = Math.max(1, Math.ceil(r.recent.length / PAGE_SIZE));
+  const closedPage = Math.min(closedPages, pageParam("closed"));
+  const closedFrom = (closedPage - 1) * PAGE_SIZE;
+  // Each table keeps the other one's page when you move.
+  const hrefFor = (open: number, closed: number) =>
+    `/follow-up?days=${days}${open > 1 ? `&page=${open}` : ""}${closed > 1 ? `&closed=${closed}` : ""}`;
+  const openHref = (page: number) => hrefFor(page, closedPage);
+  const closedHref = (page: number) => hrefFor(openPage, page);
 
   const tiles: { label: string; value: string; note: string; tone?: string }[] = [
     {
@@ -213,8 +300,7 @@ export default async function FollowUpPage({
             <CardTitle className="text-base">Follow-up steps</CardTitle>
             <CardDescription>
               {t.actionable} alerts needing action in the last {days} days, and how far they got.
-              {t.autoCleared > 0 &&
-                ` ${t.autoCleared} cleared on their own before anyone fixed them.`}
+              {t.autoCleared > 0 && ` ${t.autoCleared} cleared by system before anyone fixed them.`}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -225,7 +311,7 @@ export default async function FollowUpPage({
           <CardHeader>
             <CardTitle className="text-base">Raised vs closed per day</CardTitle>
             <CardDescription>
-              Closed = fix confirmed or cleared on its own. A gap that keeps growing means alerts
+              Closed = fix confirmed or cleared by system. A gap that keeps growing means alerts
               pile up.
             </CardDescription>
           </CardHeader>
@@ -312,6 +398,19 @@ export default async function FollowUpPage({
         </CardContent>
       </Card>
 
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">In progress ({inProgress.length})</CardTitle>
+          <CardDescription>
+            Someone said &ldquo;I&apos;m on it&rdquo; and no fix has been reported yet. The Jira
+            column shows the ticket&apos;s status and assignee.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <AlertTable rows={inProgress} empty="Nobody is working on an alert right now." />
+        </CardContent>
+      </Card>
+
       {awaiting.length > 0 && (
         <Card>
           <CardHeader>
@@ -338,7 +437,19 @@ export default async function FollowUpPage({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <AlertTable rows={open} empty="Nothing open. Every alert has been handled." />
+          <AlertTable
+            rows={open.slice(openFrom, openFrom + PAGE_SIZE)}
+            empty="Nothing open. Every alert has been handled."
+          />
+          <Pager
+            label="Still open pages"
+            page={openPage}
+            pages={openPages}
+            from={openFrom}
+            size={PAGE_SIZE}
+            total={open.length}
+            hrefFor={openHref}
+          />
         </CardContent>
       </Card>
 
@@ -350,7 +461,20 @@ export default async function FollowUpPage({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <AlertTable rows={r.recent} empty="Nothing was closed in this period." closed />
+          <AlertTable
+            rows={r.recent.slice(closedFrom, closedFrom + PAGE_SIZE)}
+            empty="Nothing was closed in this period."
+            closed
+          />
+          <Pager
+            label="Recently closed pages"
+            page={closedPage}
+            pages={closedPages}
+            from={closedFrom}
+            size={PAGE_SIZE}
+            total={r.recent.length}
+            hrefFor={closedHref}
+          />
         </CardContent>
       </Card>
     </div>

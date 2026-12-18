@@ -1,6 +1,6 @@
 // Monitoring → SSL & domains (Phase 3 step 1, A148): every site's certificate and every
 // domain's registration, soonest expiry first.
-import { can, ExpiryOverview, isClientViewer } from "@ulixops/shared";
+import { ExpiryOverview, isClientViewer, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { LiveRefresh } from "@/app/(app)/deployments/[id]/live-refresh";
@@ -122,13 +122,13 @@ export default async function SslDomainsPage() {
           <CardDescription>
             Production domains, from the registry&apos;s public RDAP service. Some country domains
             (for example .de) publish no expiry date
-            {can(user.role, "settings.manage")
+            {canUser(user, "settings.manage")
               ? ": enter it from the registrar and alerts work the same."
               : "; an Admin can enter it from the registrar."}
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <DomainsTable rows={domains} canManage={can(user.role, "settings.manage")} />
+          <DomainsTable rows={domains} canManage={canUser(user, "settings.manage")} />
         </CardContent>
       </Card>
 

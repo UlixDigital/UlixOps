@@ -1,10 +1,13 @@
 // Bulk update report on Plugins & themes: dismiss, and hide 24 h after the run (A136).
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData, TEST_DATABASE_URL, userWithSession } from "../../test/db";
+import {
+  asAppRole,
+  resetData,
+  TEST_DATABASE_URL,
+  userWithSession,
+  PLATFORM_ORG_ID,
+} from "../../test/db";
 import { createApp } from "../app";
 import { LoginGuard, MemoryCounter } from "../auth/limits";
 import { AuthService } from "../auth/service";
@@ -45,7 +48,7 @@ describe.runIf(TEST_DATABASE_URL)("bulk update report (Postgres)", () => {
       notifier,
       runner,
       sessionSecret: SECRET,
-      snapshotStore: new SnapshotStore(await mkdtemp(path.join(tmpdir(), "ulixops-report-"))),
+      snapshotStore: new SnapshotStore(runner),
       defaultRetentionDays: 7,
     });
   });
@@ -81,6 +84,7 @@ describe.runIf(TEST_DATABASE_URL)("bulk update report (Postgres)", () => {
     const siteId = created.body.id as string;
     await db.approvalRequest.create({
       data: {
+        orgId: PLATFORM_ORG_ID,
         action: "site.bulk_update",
         payload: { siteId, kind: "PRODUCTION", strategy: "snapshots", items: [], runStatus },
         requestedById: admin.user.id,

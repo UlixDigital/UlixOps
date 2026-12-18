@@ -1,6 +1,7 @@
 import type { ExecResult, SshTarget } from "@ulixops/shared";
 import ssh2 from "ssh2";
 import { describe, expect, it, vi } from "vitest";
+import { FilesSessionPool } from "./files-pool";
 import { handleJob } from "./jobs";
 import { HostKeyMismatchError, type SshConnector } from "./ssh";
 import { MemoryVault } from "./vault";
@@ -13,6 +14,7 @@ const target: SshTarget = {
   user: "wpdev",
   wpPath: "/var/www/html",
   credentialRef: "SSH_KEY_TEST",
+  vaultScope: "platform",
   hostKey: null,
 };
 
@@ -25,7 +27,7 @@ function fakeSsh(outputs: Record<string, Partial<ExecResult>>) {
     hostKey: `SHA256:${"B".repeat(43)}`,
     exec,
     // Inventory checks for a leftover `.maintenance` file (A111); default = absent.
-      sftp: vi.fn(async () => ({
+    sftp: vi.fn(async () => ({
       stat: vi.fn(async () => null),
       readFile: vi.fn(),
       readFileHead: vi.fn(),
@@ -95,6 +97,51 @@ describe("runner jobs", () => {
     expect(JSON.stringify(result)).not.toContain("secretmaterial");
   });
 
+  it("treats a custom site as connected after SSH, without WordPress (A193)", async () => {
+    const { connector } = fakeSsh({
+      "php -v": { exitCode: 0, stdout: "PHP 8.5.13 (cli)\n" },
+    });
+    const result = await handleJob(
+      { type: "site.test", target: { ...target, sitePlatform: "custom" } },
+      { vault: vaultWith(), ssh: connector },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      phpVersion: "8.5.13",
+      wpVersion: null,
+      steps: [
+        expect.objectContaining({ name: "vault", ok: true }),
+        expect.objectContaining({ name: "ssh", ok: true }),
+      ],
+    });
+    expect(JSON.stringify(result)).not.toMatch(/wordpress/i);
+  });
+
+  it("reports a Files password without echoing it (A190)", async () => {
+    const password = "sftp-password-value";
+    const vault = new MemoryVault();
+    await vault.create("FILES_SFTP_ENV1", password);
+    const { connector, connect } = fakeSsh(OK_OUTPUTS);
+    const passwordTarget = {
+      ...target,
+      authMode: "password" as const,
+      credentialRef: "FILES_SFTP_ENV1",
+      vaultScope: "platform",
+    };
+    const result = await handleJob(
+      { type: "site.test", target: passwordTarget },
+      { vault, ssh: connector },
+    );
+    expect(result).toMatchObject({ ok: true });
+    expect((result as { steps: { name: string; detail: string }[] }).steps[0]).toEqual({
+      name: "vault",
+      ok: true,
+      detail: "Files password found",
+    });
+    expect(connect).toHaveBeenCalledWith(passwordTarget, password);
+    expect(JSON.stringify(result)).not.toContain(password);
+  });
+
   it("reports each failing stage clearly", async () => {
     const missing = await handleJob(
       { type: "site.test", target: { ...target, credentialRef: "SSH_KEY_NONE" } },
@@ -141,7 +188,7 @@ describe("runner jobs", () => {
   it("creates an SSH key: private half into the vault, public half returned", async () => {
     const vault = new MemoryVault();
     const result = (await handleJob(
-      { type: "credentials.create", name: "SSH_KEY_NEW" },
+      { type: "credentials.create", vaultScope: "platform", name: "SSH_KEY_NEW" },
       { vault, ssh: fakeSsh({}).connector },
     )) as {
       publicKey: string;
@@ -154,7 +201,7 @@ describe("runner jobs", () => {
     expect(parsed instanceof Error ? null : parsed.type).toBe("ssh-ed25519");
     await expect(
       handleJob(
-        { type: "credentials.create", name: "SSH_KEY_NEW" },
+        { type: "credentials.create", vaultScope: "platform", name: "SSH_KEY_NEW" },
         { vault, ssh: fakeSsh({}).connector },
       ),
     ).rejects.toThrow(/already exists/);
@@ -162,7 +209,7 @@ describe("runner jobs", () => {
 
   it("lists credentials without values", async () => {
     const result = await handleJob(
-      { type: "credentials.list" },
+      { type: "credentials.list", vaultScope: "platform" },
       { vault: vaultWith(), ssh: fakeSsh({}).connector },
     );
     expect(result).toEqual({
@@ -174,6 +221,47 @@ describe("runner jobs", () => {
         },
       ],
     });
+  });
+
+  it("reveals the public half from a vault private key without returning the private half", async () => {
+    const vault = new MemoryVault();
+    const created = (await handleJob(
+      { type: "credentials.create", vaultScope: "platform", name: "SSH_KEY_SHOW" },
+      { vault, ssh: fakeSsh({}).connector },
+    )) as { publicKey: string };
+    const revealed = (await handleJob(
+      { type: "credentials.publicKey", vaultScope: "platform", name: "SSH_KEY_SHOW" },
+      { vault, ssh: fakeSsh({}).connector },
+    )) as { publicKey: string };
+    expect(revealed.publicKey).toBe(created.publicKey);
+    expect(JSON.stringify(revealed)).not.toContain("PRIVATE KEY");
+    await expect(
+      handleJob(
+        { type: "credentials.publicKey", vaultScope: "platform", name: "SSH_KEY_GONE" },
+        { vault, ssh: fakeSsh({}).connector },
+      ),
+    ).rejects.toThrow(/missing from the vault/);
+  });
+
+  it("deletes a credential from the vault", async () => {
+    const vault = new MemoryVault();
+    await handleJob(
+      { type: "credentials.create", vaultScope: "platform", name: "SSH_KEY_DROP" },
+      { vault, ssh: fakeSsh({}).connector },
+    );
+    await expect(
+      handleJob(
+        { type: "credentials.delete", vaultScope: "platform", name: "SSH_KEY_DROP" },
+        { vault, ssh: fakeSsh({}).connector },
+      ),
+    ).resolves.toEqual({ ok: true });
+    expect(vault.secrets.has("SSH_KEY_DROP")).toBe(false);
+    await expect(
+      handleJob(
+        { type: "credentials.delete", vaultScope: "platform", name: "SSH_KEY_DROP" },
+        { vault, ssh: fakeSsh({}).connector },
+      ),
+    ).rejects.toThrow(/missing from the vault/);
   });
 
   it("runs an allowlisted command at the site's path and redacts the output", async () => {
@@ -419,5 +507,48 @@ describe("site inventory", () => {
     expect(result.plugins[0]?.title).toHaveLength(300);
     expect(result.themes).toEqual([]);
     expect(result.warnings.some((w) => /^Themes could not be listed/.test(w))).toBe(true);
+  });
+});
+
+describe("site.files deadline (A196)", () => {
+  const filesTarget = {
+    host: "sftp.example.com",
+    port: 22,
+    user: "site",
+    wpPath: "/html",
+    credentialRef: "FILES_SFTP_TEST",
+    vaultScope: "platform",
+    hostKey: null,
+    nativeSftpOnly: true,
+    authMode: "password" as const,
+    protocol: "sftp" as const,
+  };
+
+  it("soft-fails a hung recursive delete once, without retrying, and says it may be partial", async () => {
+    const vault = new MemoryVault();
+    await vault.create("FILES_SFTP_TEST", "secret-pass");
+    const sftp = vi.fn(() => new Promise<never>(() => undefined));
+    const connect = vi.fn(async () => ({
+      hostKey: "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      sftp,
+      close: vi.fn(),
+    }));
+    const filesPool = new FilesSessionPool({ connect }, vault, Date.now, 30);
+
+    const result = (await handleJob(
+      {
+        type: "site.files",
+        target: filesTarget,
+        op: { kind: "delete", path: "wp-content/plugins/js_composer-off", recursive: true },
+      },
+      { vault, ssh: { connect }, filesPool },
+    )) as { ok: boolean; detail: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/stopped responding/);
+    expect(result.detail).toMatch(/run the delete again/);
+    expect(connect).toHaveBeenCalledTimes(1);
+    filesPool.closeAll();
   });
 });

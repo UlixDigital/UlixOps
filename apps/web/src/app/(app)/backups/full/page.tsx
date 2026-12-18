@@ -1,11 +1,12 @@
 // Backups → Full backups (Phase 2 step 5, A145): Google Drive connection, weekly schedule, the
 // backup in progress, every site's copy on Drive, history, and how to restore.
+import { widthPct } from "@/lib/pct-class";
 import {
-  can,
   FullBackupList,
   FullBackupOverview,
   type FullBackupStatus,
   WEEKDAYS,
+  canUser,
 } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -16,6 +17,7 @@ import { EnvBadge } from "@/components/env-badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
+import { ComingSoon } from "@/components/coming-soon";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { formatBytes } from "@/lib/backups";
 import { formatUtc, timeAgo } from "@/lib/format";
@@ -65,7 +67,8 @@ export default async function FullBackupsPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const { user } = await requireSession();
+  const { user, org } = await requireSession();
+  if (!org.isPlatform) return <ComingSoon what="Full backups to Google Drive" />;
   const raw = (await searchParams).status;
   const status = FILTERS.find((f) => f.status === raw)?.status ?? null;
   const auth = await apiAuth();
@@ -73,9 +76,9 @@ export default async function FullBackupsPage({
     apiGet("/full-backups/overview", FullBackupOverview, auth, { timeoutMs: 30_000 }),
     apiGet(`/full-backups?limit=100${status ? `&status=${status}` : ""}`, FullBackupList, auth),
   ]);
-  const canRun = can(user.role, "sites.refresh");
-  const canManage = can(user.role, "settings.manage");
-  const canRestore = can(user.role, "backups.restore");
+  const canRun = canUser(user, "sites.refresh");
+  const canManage = canUser(user, "settings.manage");
+  const canRestore = canUser(user, "backups.restore");
   const header = (
     <>
       <div>
@@ -142,8 +145,8 @@ export default async function FullBackupsPage({
                   className={cn(
                     "h-full rounded-full",
                     quota > 90 ? "bg-destructive" : "bg-primary",
+                    widthPct(quota),
                   )}
-                  style={{ width: `${quota}%` }}
                 />
               </div>
             </div>

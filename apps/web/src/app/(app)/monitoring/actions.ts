@@ -86,7 +86,7 @@ export async function setUptimeEnabledAction(
   if (!res.ok) return { error: errorMessage(res.error) };
   await setFlash(
     body.data.enabled
-      ? "Uptime monitoring resumed. The next check runs within 5 minutes."
+      ? "Uptime monitoring resumed. The next check runs within a minute."
       : "Uptime monitoring paused for this site. No down alerts until you resume it.",
   );
   revalidatePath(UPTIME_PAGE);

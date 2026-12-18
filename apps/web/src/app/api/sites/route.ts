@@ -1,5 +1,5 @@
 // Fresh site list for the Sites page (A123). Bypasses Next.js soft-nav RSC cache.
-import { can, SiteList } from "@ulixops/shared";
+import { SiteList, canUser } from "@ulixops/shared";
 import { NextResponse } from "next/server";
 import { apiGet } from "@/lib/api";
 import { apiAuth, readSession } from "@/lib/auth";
@@ -11,7 +11,7 @@ export async function GET(req: Request) {
   if (session.status !== "valid") {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  if (!can(session.session.user.role, "sites.view")) {
+  if (!canUser(session.session.user, "sites.view")) {
     return NextResponse.json({ error: "forbidden" }, { status: 403 });
   }
   const archived = new URL(req.url).searchParams.get("archived") === "1";

@@ -34,7 +34,8 @@ export const SetupPasswordRequest = z.object({
   context: AuthContext,
 });
 export const EnrollStartRequest = z.object({ challengeToken: Token });
-export const SessionRequest = z.object({ sessionToken: Token });
+/** `passive`: a background poll that must not extend the 30 min idle timeout (A225). */
+export const SessionRequest = z.object({ sessionToken: Token, passive: z.boolean().optional() });
 export const LogoutRequest = z.object({ sessionToken: Token, context: AuthContext });
 
 export const ChallengeResponse = z.object({
@@ -54,9 +55,20 @@ export const EnrollStartResponse = z.object({
 });
 export type EnrollStartResponse = z.infer<typeof EnrollStartResponse>;
 
-export const SetupInspectResponse = z.object({ email: z.string() });
+export const SetupInspectResponse = z.object({
+  email: z.string(),
+  /** Set when the link is a company invite (A202): the Owner registers the company. */
+  company: z.object({ name: z.string() }).nullable().optional(),
+});
 
-export const Role = z.enum(["SUPER_ADMIN", "ADMIN", "DEVELOPER", "VIEWER", "CLIENT_VIEWER"]);
+export const Role = z.enum([
+  "SUPER_ADMIN",
+  "OWNER",
+  "ADMIN",
+  "DEVELOPER",
+  "VIEWER",
+  "CLIENT_VIEWER",
+]);
 
 /**
  * Roles Admins may invite or assign (A134). SUPER_ADMIN is never inviteable — only a
@@ -73,8 +85,11 @@ export const SuperAssignableRole = z.enum([
   "CLIENT_VIEWER",
 ]);
 
-/** Admins and Super Admins: "the team" for alerts, last-Admin protection and approvals. */
-export const ADMIN_ROLES = ["SUPER_ADMIN", "ADMIN"] as const;
+/**
+ * Admins, Super Admins (Ulix) and company Owners (A199): "the team" for alerts, last-Admin
+ * protection and approvals.
+ */
+export const ADMIN_ROLES = ["SUPER_ADMIN", "OWNER", "ADMIN"] as const;
 export const isAdminRole = (role: string): boolean =>
   (ADMIN_ROLES as readonly string[]).includes(role);
 
@@ -89,6 +104,26 @@ export const SessionInfo = z.object({
     role: Role,
     /** Set only for CLIENT_VIEWER: the single site tag they may see (A178). */
     viewTag: z.string().nullable(),
+    /** The company workspace the user belongs to (A199). Every query is scoped to it. */
+    orgId: z.string(),
+    /** Permissions an owner switched off for this person (access controller). */
+    blockedPermissions: z.array(z.string()).default([]),
+    /** 0 = no profile picture; changes whenever it does. */
+    avatarVersion: z.number().int().nonnegative().default(0),
+  }),
+  org: z.object({
+    id: z.string(),
+    name: z.string(),
+    /** Ulix Digital, the system owner. */
+    isPlatform: z.boolean(),
+    status: z.enum(["INCOMPLETE", "ACTIVE", "PAST_DUE", "SUSPENDED", "CANCELED"]),
+    /**
+     * Read-only (A202/A204): suspended, cancelled, or unpaid for longer than the 7-day grace.
+     * Always false for Ulix Digital.
+     */
+    readOnly: z.boolean(),
+    /** While PAST_DUE: when the grace period ends and the company becomes read-only. */
+    graceEndsAt: z.iso.datetime().nullable(),
   }),
   sessionId: z.string(),
   expiresAt: z.iso.datetime(),
@@ -123,10 +158,13 @@ export const AuthErrorCode = z.enum([
   "runner_failed",
   "url_taken",
   "name_taken",
+  "credential_in_use",
+  "custom_site",
   "out_of_date",
   "own_request",
   "already_decided",
   "connection_untested",
+  "connection_required",
   "site_busy",
   "site_archived",
   "no_snapshot",
@@ -167,10 +205,29 @@ export const AuthErrorCode = z.enum([
   "record_outside_zone",
   "record_not_managed",
   "alert_state",
+  "jira_not_available",
+  "jira_failed",
+  "jira_busy",
+  "jira_has_ticket",
+  "jira_no_such_task",
   "smtp_not_configured",
   "not_ready",
   "no_recipients",
   "send_failed",
+  "ip_not_allowed",
+  "site_limit_reached",
+  "company_suspended",
+  "already_registered",
+  "not_suspended",
+  "billing_not_configured",
+  "billing_failed",
+  "already_subscribed",
+  "not_subscribed",
+  "too_many_sites",
+  "custom_plan",
+  "same_plan",
+  "host_not_allowed",
+  "not_registered",
 ]);
 export type AuthErrorCode = z.infer<typeof AuthErrorCode>;
 export const AuthError = z.object({ error: AuthErrorCode });

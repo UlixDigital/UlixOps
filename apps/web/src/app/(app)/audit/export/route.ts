@@ -1,4 +1,4 @@
-import { can } from "@ulixops/shared";
+import { canUser } from "@ulixops/shared";
 import { type NextRequest, NextResponse } from "next/server";
 import { INTERNAL_API_URL } from "@/lib/api";
 import { apiAuth, readSession } from "@/lib/auth";
@@ -12,7 +12,7 @@ export async function GET(request: NextRequest) {
     // Relative: behind the tunnel request.url is the container's address (0.0.0.0:3000).
     return new NextResponse(null, { status: 303, headers: { location: "/login" } });
   }
-  if (!can(state.session.user.role, "audit.view")) {
+  if (!canUser(state.session.user, "audit.view")) {
     return new NextResponse("Forbidden", { status: 403 });
   }
   const query = new URLSearchParams();

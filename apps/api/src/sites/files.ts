@@ -1,20 +1,25 @@
 // Site file manager API (A179): browse and mutate under wpPath over the runner's SFTP.
-import { randomUUID } from "node:crypto";
+import { claimEnvLock, releaseEnvLock } from "./env-lock";
+import { targetNotAllowed } from "./target-guard";
+import { vaultScopeOf } from "../orgs/platform";
 import {
+  canUser,
+  isSecretRelPath,
   FILES_MAX_BYTES,
   FilesDeleteBody,
   FilesMkdirBody,
   FilesRenameBody,
+  FilesProtocol,
   FilesSftpConnectionUpdate,
-  FilesSftpConnectionView,
+  type FilesSftpConnectionView,
   filesSftpPasswordRefFor,
+  normalizeFilesLogonKind,
   FilesWriteBody,
   HostKeyFingerprint,
   RecordId,
   RelPath,
   SealKeyResult,
   SecretSetResult,
-  SITE_JOB_STALE_MS,
   SiteFilesListResult,
   SiteFilesMutateResult,
   SiteFilesReadResult,
@@ -25,9 +30,9 @@ import { z } from "zod";
 import { audit } from "../audit";
 import { sealTo } from "../credentials/api-keys";
 import type { Db } from "../db";
-import { Prisma } from "../generated/prisma/client";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
+import { type AccessUser, siteWhereForUser } from "./access";
 import { callRunner } from "./routes";
 
 export interface SiteFilesDeps {
@@ -60,42 +65,69 @@ const Mismatch = z.object({
   presented: z.string(),
 });
 
-function filesTargetOf(env: {
-  sshHost: string;
-  sshPort: number;
-  sshUser: string;
-  wpPath: string;
-  credentialRef: string;
-  hostKey: string | null;
+/** True when a dedicated Files connection is saved (A185 — never Overview SSH). */
+export function filesConnectionConfigured(env: {
+  filesSftpHost: string | null;
+  filesSftpUser: string | null;
+  filesSftpPath: string | null;
+}): env is {
+  filesSftpHost: string;
+  filesSftpUser: string;
+  filesSftpPath: string;
+} {
+  return Boolean(env.filesSftpHost && env.filesSftpUser && env.filesSftpPath);
+}
+
+/** Build the runner target from the Files connection only (no site SSH fallback). */
+export function filesTargetOf(env: {
+  orgId: string;
   filesSftpHost: string | null;
   filesSftpPort: number | null;
   filesSftpUser: string | null;
   filesSftpPath: string | null;
+  filesSftpProtocol: string | null;
   filesSftpCredentialRef: string | null;
   filesSftpAuthKind: string | null;
   filesSftpHostKey: string | null;
 }) {
-  if (env.filesSftpHost && env.filesSftpUser && env.filesSftpPath) {
-    const passwordAuth = env.filesSftpAuthKind === "password";
-    return {
-      host: env.filesSftpHost,
-      port: env.filesSftpPort ?? 2222,
-      user: env.filesSftpUser,
-      wpPath: env.filesSftpPath,
-      credentialRef: env.filesSftpCredentialRef || env.credentialRef,
-      hostKey: env.filesSftpHostKey,
-      nativeSftpOnly: true as const,
-      ...(passwordAuth ? { authMode: "password" as const } : {}),
-    };
+  if (!filesConnectionConfigured(env)) {
+    throw new Error("Files connection is not configured");
   }
+  const logon = normalizeFilesLogonKind(env.filesSftpAuthKind);
+  const protocol = FilesProtocol.safeParse(env.filesSftpProtocol ?? "sftp");
+  const proto = protocol.success ? protocol.data : "sftp";
   return {
-    host: env.sshHost,
-    port: env.sshPort,
-    user: env.sshUser,
-    wpPath: env.wpPath,
-    credentialRef: env.credentialRef,
-    hostKey: env.hostKey,
+    host: env.filesSftpHost,
+    port: env.filesSftpPort ?? (proto === "sftp" ? 2222 : 21),
+    user: logon === "anonymous" ? "anonymous" : env.filesSftpUser,
+    wpPath: env.filesSftpPath,
+    credentialRef:
+      logon === "anonymous" ? "FILES_SFTP_ANON" : env.filesSftpCredentialRef || "FILES_SFTP_ANON",
+    vaultScope: vaultScopeOf(env.orgId),
+    hostKey: proto === "sftp" ? env.filesSftpHostKey : null,
+    nativeSftpOnly: proto === "sftp" ? (true as const) : undefined,
+    protocol: proto,
+    ...(logon === "normal"
+      ? { authMode: "password" as const }
+      : logon === "anonymous"
+        ? { authMode: "anonymous" as const }
+        : { authMode: "key" as const }),
   };
+}
+
+/**
+ * Secret-looking files (wp-config.php, .env, keys) hold passwords and salts. Reading, changing,
+ * renaming or deleting them needs `secrets.manage`, so a Developer who can browse and edit
+ * theme files cannot reach the database password (A229).
+ */
+function secretDenied(
+  user: { role: string; blockedPermissions?: readonly string[] | undefined },
+  ...paths: string[]
+): boolean {
+  return (
+    paths.some((p) => isSecretRelPath(p)) &&
+    !canUser(user as Parameters<typeof canUser>[0], "secrets.manage")
+  );
 }
 
 function sftpView(env: {
@@ -103,55 +135,42 @@ function sftpView(env: {
   filesSftpPort: number | null;
   filesSftpUser: string | null;
   filesSftpPath: string | null;
+  filesSftpProtocol?: string | null;
   filesSftpCredentialRef: string | null;
   filesSftpAuthKind: string | null;
   filesSftpHostKey: string | null;
 }): z.infer<typeof FilesSftpConnectionView> {
-  const authKind = env.filesSftpAuthKind === "password" ? "password" : "key";
+  const logonType = normalizeFilesLogonKind(env.filesSftpAuthKind);
+  const protocol = FilesProtocol.safeParse(env.filesSftpProtocol ?? null);
   return {
     enabled: Boolean(env.filesSftpHost && env.filesSftpUser && env.filesSftpPath),
+    protocol: protocol.success ? protocol.data : env.filesSftpHost ? "sftp" : null,
     host: env.filesSftpHost,
     port: env.filesSftpPort,
     user: env.filesSftpUser,
     path: env.filesSftpPath,
-    authKind,
-    credentialRef: authKind === "key" ? env.filesSftpCredentialRef : null,
-    passwordSet: authKind === "password" && Boolean(env.filesSftpCredentialRef),
+    logonType,
+    credentialRef: logonType === "key" ? env.filesSftpCredentialRef : null,
+    passwordSet: logonType === "normal" && Boolean(env.filesSftpCredentialRef),
     hostKeyPinned: Boolean(env.filesSftpHostKey),
   };
 }
 
-async function claim(db: Db, environmentId: string, now: () => Date): Promise<string | null> {
-  const token = randomUUID();
-  const at = now();
-  try {
-    await db.siteEnvironmentLock.create({ data: { environmentId, token, lockedAt: at } });
-    return token;
-  } catch (error) {
-    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002"))
-      throw error;
-  }
-  const taken = await db.siteEnvironmentLock.updateMany({
-    where: { environmentId, lockedAt: { lt: new Date(at.getTime() - SITE_JOB_STALE_MS) } },
-    data: { token, lockedAt: at },
-  });
-  return taken.count === 1 ? token : null;
-}
+const claim = claimEnvLock;
 
-const release = (db: Db, environmentId: string, token: string) =>
-  db.siteEnvironmentLock.deleteMany({ where: { environmentId, token } });
+const release = releaseEnvLock;
 
 /** Mounted on /sites — paths like /:id/environments/:kind/files. */
 export function siteFilesRouter(deps: SiteFilesDeps): Router {
   const { db, now, runner } = deps;
   const router = Router();
 
-  const envOf = async (siteId: unknown, kind: unknown) => {
+  const envOf = async (user: AccessUser, siteId: unknown, kind: unknown) => {
     const id = RecordId.safeParse(siteId);
     const k = Kind.safeParse(kind ?? "production");
     if (!id.success || !k.success) return null;
-    return db.siteEnvironment.findUnique({
-      where: { siteId_kind: { siteId: id.data, kind: k.data } },
+    return db.siteEnvironment.findFirst({
+      where: { siteId: id.data, kind: k.data, site: siteWhereForUser(user) },
       include: { site: { select: { id: true, name: true, archived: true } } },
     });
   };
@@ -166,12 +185,9 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     { ok: true; body: unknown } | { ok: false; status: number; error: string; detail?: string }
   > {
     if (env.site.archived) return { ok: false, status: 409, error: "site_archived" };
-    const usingFilesSftp = Boolean(
-      env.filesSftpHost && env.filesSftpUser && env.filesSftpPath,
-    );
-    // Dedicated SFTP can TOFU its own host key; SSH path still needs a tested site connection.
-    if (!usingFilesSftp && !env.hostKey)
-      return { ok: false, status: 409, error: "connection_untested" };
+    // Files tab is standalone (A185): never fall back to Overview SSH.
+    if (!filesConnectionConfigured(env))
+      return { ok: false, status: 409, error: "connection_required" };
 
     let token: string | null = null;
     if (mutate) {
@@ -200,9 +216,9 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
       try {
         const target = filesTargetOf(env);
         raw = await runner.run({ type: "site.files", target, op }, JOB_TIMEOUT_MS);
-        // Pin dedicated SFTP host key on first successful use (TOFU).
+        // Pin SFTP host key on first successful use (TOFU). FTP/FTPS has no SSH host key.
         if (
-          usingFilesSftp &&
+          (target.protocol ?? "sftp") === "sftp" &&
           !env.filesSftpHostKey &&
           typeof raw === "object" &&
           raw &&
@@ -302,7 +318,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files",
     authorize("sites.refresh", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -329,7 +345,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/content",
     authorize("sites.refresh", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -340,6 +356,10 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
         return;
       }
       const user = sessionOf(req).user;
+      if (secretDenied(user, path.data)) {
+        res.status(403).json({ error: "forbidden" });
+        return;
+      }
       const ran = await callRunner(res, () =>
         runOp(env, { kind: "read", path: path.data }, false, user.id, clientIpOf(req)),
       );
@@ -348,6 +368,20 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
         res.status(ran.status).json({ error: ran.error, detail: ran.detail });
         return;
       }
+      // Reading a secret file is recorded (the path, never the content).
+      if (isSecretRelPath(path.data))
+        await audit(
+          db,
+          {
+            userId: user.id,
+            action: "site.files.read.secret",
+            result: "success",
+            ip: clientIpOf(req),
+            siteIds: [env.site.id],
+            meta: { kind: env.kind, path: path.data },
+          },
+          now(),
+        );
       res.json(ran.body);
     },
   );
@@ -356,7 +390,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/content",
     authorize("sites.manage", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -387,6 +421,10 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
         contentBase64 = buf.toString("base64");
       }
       const user = sessionOf(req).user;
+      if (secretDenied(user, body.data.path)) {
+        res.status(403).json({ error: "forbidden" });
+        return;
+      }
       const ran = await callRunner(res, () =>
         runOp(
           env,
@@ -409,7 +447,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/mkdir",
     authorize("sites.manage", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -436,7 +474,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/rename",
     authorize("sites.manage", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -447,6 +485,10 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
         return;
       }
       const user = sessionOf(req).user;
+      if (secretDenied(user, body.data.from, body.data.to)) {
+        res.status(403).json({ error: "forbidden" });
+        return;
+      }
       const ran = await callRunner(res, () =>
         runOp(
           env,
@@ -469,7 +511,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/delete",
     authorize("sites.manage", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -480,6 +522,10 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
         return;
       }
       const user = sessionOf(req).user;
+      if (secretDenied(user, body.data.path)) {
+        res.status(403).json({ error: "forbidden" });
+        return;
+      }
       const ran = await callRunner(res, () =>
         runOp(
           env,
@@ -502,7 +548,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/sftp",
     authorize("sites.refresh", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -515,7 +561,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
     "/:id/environments/:kind/files/sftp",
     authorize("sites.manage", deps),
     async (req, res) => {
-      const env = await envOf(req.params.id, req.params.kind);
+      const env = await envOf(sessionOf(req).user, req.params.id, req.params.kind);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -531,6 +577,13 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
       }
       const user = sessionOf(req).user;
       const ip = clientIpOf(req);
+      if (
+        body.data !== null &&
+        targetNotAllowed(sessionOf(req).org, [{ sshHost: body.data.host }])
+      ) {
+        res.status(400).json({ error: "host_not_allowed" });
+        return;
+      }
       if (body.data === null) {
         const updated = await db.siteEnvironment.update({
           where: { id: env.id },
@@ -539,6 +592,7 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
             filesSftpPort: null,
             filesSftpUser: null,
             filesSftpPath: null,
+            filesSftpProtocol: null,
             filesSftpCredentialRef: null,
             filesSftpAuthKind: null,
             filesSftpHostKey: null,
@@ -562,33 +616,42 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
       const next = body.data;
       const hostChanged =
         next.host !== env.filesSftpHost ||
-        next.port !== (env.filesSftpPort ?? 2222) ||
-        next.user !== env.filesSftpUser;
+        next.port !== (env.filesSftpPort ?? next.port) ||
+        next.user !== env.filesSftpUser ||
+        next.protocol !== (env.filesSftpProtocol ?? "sftp");
 
-      let credentialRef: string;
-      let authKind: "key" | "password";
-      if (next.authKind === "key") {
-        authKind = "key";
+      let credentialRef: string | null;
+      const logonType = next.logonType;
+      if (logonType === "key") {
         credentialRef = next.credentialRef;
+      } else if (logonType === "anonymous") {
+        credentialRef = null;
       } else {
-        authKind = "password";
         credentialRef = filesSftpPasswordRefFor(env.id);
         const alreadySet =
-          env.filesSftpAuthKind === "password" && env.filesSftpCredentialRef === credentialRef;
+          normalizeFilesLogonKind(env.filesSftpAuthKind) === "normal" &&
+          env.filesSftpCredentialRef === credentialRef;
         if (!next.password && !alreadySet) {
           res.status(400).json({ error: "bad_request" });
           return;
         }
         if (next.password) {
+          const passwordRef = credentialRef;
+          if (!passwordRef) {
+            res.status(500).json({ error: "missing_credential_ref" });
+            return;
+          }
+          const password = next.password;
           const pub = await callRunner(res, () => deps.runner.run({ type: "secrets.publicKey" }));
           if (pub === null) return;
           const { keyId, publicKey } = SealKeyResult.parse(pub);
           const raw = await callRunner(res, () =>
             deps.runner.run({
               type: "secrets.setFilesSftpPassword",
-              name: credentialRef,
+              name: passwordRef,
+              vaultScope: vaultScopeOf(env.orgId),
               keyId,
-              ciphertext: sealTo(publicKey, next.password!),
+              ciphertext: sealTo(publicKey, password),
             }),
           );
           if (raw === null) return;
@@ -605,12 +668,13 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
         data: {
           filesSftpHost: next.host,
           filesSftpPort: next.port,
-          filesSftpUser: next.user,
+          filesSftpUser: logonType === "anonymous" ? "anonymous" : next.user,
           filesSftpPath: next.path,
+          filesSftpProtocol: next.protocol,
           filesSftpCredentialRef: credentialRef,
-          filesSftpAuthKind: authKind,
-          // New endpoint → re-pin on next successful list.
-          ...(hostChanged ? { filesSftpHostKey: null } : {}),
+          filesSftpAuthKind: logonType,
+          // New endpoint / protocol → re-pin SFTP host key on next successful list.
+          ...(hostChanged || next.protocol !== "sftp" ? { filesSftpHostKey: null } : {}),
         },
       });
       await audit(
@@ -625,12 +689,13 @@ export function siteFilesRouter(deps: SiteFilesDeps): Router {
             kind: env.kind,
             host: next.host,
             port: next.port,
-            user: next.user,
+            user: logonType === "anonymous" ? "anonymous" : next.user,
             path: next.path,
-            authKind,
+            protocol: next.protocol,
+            logonType,
             // Never audit the password. Key mode may record the vault key name only.
-            credentialRef: authKind === "key" ? credentialRef : undefined,
-            passwordRotated: authKind === "password" && Boolean(next.authKind === "password" && next.password),
+            credentialRef: logonType === "key" ? credentialRef : undefined,
+            passwordRotated: logonType === "normal" && Boolean(next.password),
           },
         },
         now(),

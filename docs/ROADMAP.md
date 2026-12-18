@@ -7,6 +7,7 @@ Source: docs/SPEC.md sections 2 and 11. Work strictly in Build Order; tick a ste
 - [x] **Phase 1 (this spec):** secure foundation, auth & roles, site registry, SSH/WP-CLI connector, custom plugin registry, staged + phased deployments, pre-update snapshots, health checks, rollback, audit log, notifications. Target: WP Engine sites first.
 - [x] **Phase 2:** vulnerability scanning (Wordfence Intelligence feed + Wordfence CLI), PHP version tracker, file integrity monitoring, scheduled encrypted backups to Google Drive.
 - [ ] **Phase 3 (in progress, see Phase 3 Build Order):** Cloudflare DNS management (migration, editing, snapshots, change alerts), SSL & domain expiry alerts, uptime monitoring.
+- [ ] **Phase 5 (owner request 2026-12-10, A199):** sister companies get their own workspace on our hub, invite-only, paid monthly by Stripe (1 / 10 / 25 sites = $39 / $290 / $625); Ulix is the system owner and does not enter company workspaces. See Phase 5 Build Order.
 - [ ] **Phase 4 (in progress):** visual checks, scheduled updates, PHP error log, and monthly reports done; non-WP Engine hosts still open.
 
 Build Phase 1 so that later phases plug in cleanly (modular services, shared job queue, shared audit log).
@@ -14,7 +15,7 @@ Build Phase 1 so that later phases plug in cleanly (modular services, shared job
 ## Phase 1 Build Order (spec section 11)
 
 - [ ] **Step 0, before coding (human tasks):**
-  - [x] Provision VPS: AWS EC2 `ulixops@18.218.128.255` (hardened with `scripts/vps-setup.sh`)
+  - [x] Provision VPS: AWS EC2 `ulixops@3.19.16.101` (hardened with `scripts/vps-setup.sh`; moved from `18.218.128.255` on 2026-12-03, A195)
   - [ ] Set up Cloudflare Zero Trust: Access app + tunnel for `ulixops.ulixdigital.com` (docs/DEPLOY.md)
   - [x] Set up the secrets vault: self-hosted Infisical in the stack (A46); set up locally 2026-10-29, on the VPS by the first `scripts/deploy.sh` run
   - [ ] Get WP Engine SSH Gateway access + API credentials
@@ -61,7 +62,7 @@ Build Phase 1 so that later phases plug in cleanly (modular services, shared job
   - [x] Smart WP Engine add-site: URL + vault key (+ install hint when needed); auto SSH fill and Test connection (A107)
   - [x] Bulk plugin/theme update approval UX: review gate, approver list, background run, live progress, report, failure alerts (A104–A108)
   - [x] New SSH key, server, port or user and host-key resets wait for a second Admin; Approvals screen (A47, A48)
-  - [x] Settings → Credentials: create Ed25519 keys in the vault (public key shown once), usage per site, 90-day rotation reminders (A50)
+  - [x] Settings → Credentials: create Ed25519 keys in the vault (public key shown once), usage per site, 90-day rotation reminders (A50); show public key again + remove unused keys (A189)
   - [x] Test connection: vault → SSH → WP-CLI → WordPress, versions stored, host key pinned on first success, mismatch alert (A51)
   - [x] Verified: API integration tests (stub runner), runner unit + real-SSH tests against `test-wp`, live flow on the local stack
 - [x] **6.** Site detail: inventory via WP-CLI, plugins & themes, emergency actions. _Done 2026-10-29._
@@ -126,6 +127,11 @@ The spec gives Phase 2 features but no order; smallest first.
   - [x] Settings → Credentials: Wordfence API key entry after second-Admin approval, sealed to the runner, vault only (A133)
   - [x] Owner: request the key in Settings → Credentials, second Admin approves, paste the key (docs/DEPLOY.md Notes) _Done 2026-10-31._
 - [x] **Ops (2026-10-31):** Super Admin role with self-approval and alerts to the other Admins (A134); WordPress core update with automatic rollback, plus honest "Not checked" update status (A135); long actions no longer break behind Cloudflare, "working on this site" banner, dismissable bulk reports (A136); delete inactive plugins/themes with a snapshot first (A137).
+- [x] **Ops (2026-11-18):** Super Admin multi-select delete for hub Quick snapshots and registry Plugins/versions (A188); never uninstalls from sites or removes Drive full backups.
+- [x] **Ops (2026-12-14):** Drive-only backups (A211, A212): quick snapshots are encrypted and uploaded to Google Drive from memory, verified, restored from Drive, expired by deleting the Drive file; no snapshot volume, key or store dir on the hub; an update is blocked when no restore point can be saved. Hub DB backup script refuses to run on the hub. Audit in docs/SECURITY.md.
+- [x] **Ops (2026-12-14):** macOS Liquid-Glass restyle (A213): reports overview, report detail and PDF, plus app-wide base (shared Card, SF font stack, 12px radius); no data changes.
+- [x] **Ops (2026-12-15):** Whole-system audit (A225): security, logic, runner and UI fixes, `pnpm audit:deps` clean, all suites green (shared 563, runner 265 incl. real SSH, API 415). Findings that need an owner decision are in A226; **not deployed**.
+- [x] **Ops (2026-12-15):** Company sites kept off the hub network (A227) and each company connects its own Google Drive for snapshots (A228); **not deployed**, Stripe and Access for companies still open.
 - [x] **P2-3.** Malware scan: Wordfence CLI over SSH as an allowlisted runner op; results stored per site. _Done 2026-10-31 (A138); engine switched to ClamAV + YARA webshell rules after Wordfence discontinued CLI (A140)._
   - [x] Scanner sidecar container (ClamAV + pinned, hash-checked YARA webshell rules; hardened, 2 GB cap); runner streams a filtered copy over SSH into the shared `scan-work` volume
   - [x] API: scans + findings, one at a time, weekly rotation, alerts, audit; UI on the site Security tab and the Security page
@@ -164,6 +170,11 @@ The spec gives Phase 2 features but no order; smallest first.
   - [x] **A181.** Soft-fail Files SFTP auth/connect with clear detail; "Fill from site SSH" helper
   - [x] **A182.** Dedicated Files SFTP password auth (sealed vault secret; FileZilla-style)
   - [x] **A183.** Files SFTP session pool + faster list / non-blocking Files tab
+  - [x] **A184.** Files SFTP: rethrow ECONNRESET so pool reconnects; cache SFTP channel
+  - [x] **A185.** FileZilla-style Files connection (SFTP/FTP/FTPS; no Overview SSH fallback)
+  - [x] **A186.** Optional per-environment WP-CLI PHP path (`WP_CLI_PHP`) for hosts whose default CLI lacks mysqli (SWCP php8.2)
+  - [x] **A190.** Overview SSH uses the sealed Files password when SFTP Normal is the same host, port, and user
+  - [x] **A193.** Custom sites: Site type WordPress or Custom. Custom Test connection is SSH (and `php -v`) only; inventory and WordPress updates are refused
 
 ## Phase 3 Build Order (A148)
 
@@ -177,13 +188,14 @@ The spec gives Phase 3 features but no order; smallest first, as proposed in the
 - [x] **P3-2.** Uptime monitoring: per-site checks every few minutes, response time, incidents (down/up alerts), sites list uptime column, dashboard "Sites down". _Done 2026-10-31 (A149)._
   - [x] Shared: probe job + result contracts, "up" rule (< HTTP 500, no WordPress error page), down-after-2 state machine, uptime %, views; unit tests
   - [x] Runner `monitor.uptime` on its own `monitor-ops` queue (never waits behind scans/backups): GET with manual redirects (public hosts only), 10 s timeout, one retry, 10 in parallel; unit tests with fake fetch, plus a real probe of the local `test-wp` container
-  - [x] API: `UptimeMonitor` / `UptimeCheck` / `UptimeIncident` (migration), every 5 min, incidents + `uptime.down` / `uptime.up` alerts, hub-job lock and all-sites-failed guards, pause/resume (Admin), Check now, 30-day samples / 1-year incidents, audit; Postgres integration tests
+  - [x] API: `UptimeMonitor` / `UptimeCheck` / `UptimeIncident` (migration), every 1 min (A207; was 5 min), incidents + `uptime.down` / `uptime.up` alerts, hub-job lock and all-sites-failed guards, pause/resume (Admin), Check now, 30-day samples / 1-year incidents, audit; Postgres integration tests
   - [x] Web: Monitoring → Uptime (default tab), site Uptime & SSL tab (status, 24 h / 7 / 30 days, hourly strip, incidents), sites list Uptime column, dashboard "Sites down"
-- [x] **P3-3.** Cloudflare DNS management: scoped API token (DNS edit only, owner-created), zones and records table with add / edit / delete, snapshot before every change + rollback, change alerts, migration checklist, cache purge. _Done 2026-11-01 (A156); live use needs the owner's Cloudflare token._
+- [x] **P3-3.** Cloudflare DNS management: scoped API token (DNS edit only, owner-created), zones and records table with add / edit / delete, snapshot before every change + rollback, change alerts, migration checklist, cache purge. _Done 2026-11-01 (A156); live use needs the owner's Cloudflare token. 2026-12-14 (A208): DNS jobs moved to their own `dns-ops` runner queue so refreshes no longer time out behind 1-minute uptime._
   - [x] Shared: record rules per type (A, AAAA, CNAME, TXT, MX managed; others read-only), names relative to the zone, rollback planning, diff text, migration steps, `dns.*` jobs on the `monitor-ops` queue, `dns.manage` permission (Admin), `dns.changed` alert; unit tests
   - [x] Runner: Cloudflare client (zones, records, ordered changes stopping at the first failure, cache purge), token from the vault only and redacted from every error; unit tests with a fake API, plus a read-only check against the real API (ulixdigital.com, 31 records)
   - [x] API: `DnsZone` / `DnsSnapshot` / `DnsChange` / `DnsRollback` (migration), read every 6 hours (hourly tick) with outside-change alerts, snapshot before and after every edit, rollback via `dns.rollback` approval, purge, checklist, audit; Postgres integration tests
   - [x] Web: DNS in the sidebar (domains list, domain page: records add / edit / delete, snapshots + rollback, change history, migration checklist, cache purge); Cloudflare token card in Settings → Credentials with creation steps
+  - [x] **Cloudflare insight (A218, 2026-12-14, not deployed):** DNS renamed to "Cloudflare" in the UI; read-only `cf.insights` runner job (7-day traffic, SSL/TLS, Always HTTPS, WAF, Bot Fight Mode, security level, DNSSEC, firewall events), API `GET /dns/zones/:id/insights` and `GET /dns/site/:siteId`, insight cards on the domain page, **Cloudflare tab on every site** (empty state when no zone matches); tests in shared, runner and API. _Next (proposed):_ approved writes for Cloudflare settings and firewall rules, then notifications for posture drops.
   - [x] Owner: created the Cloudflare token and entered it in Settings → Credentials _(2026-11-01)_
 
 - [x] **P3-4.** Alert follow-up (owner request 2026-11-01, not in the spec): unread alerts in a top-bar bell with popups, and a Super Admin page tracking who saw each alert, who fixed it, what they did and whether the fix held. _Done 2026-11-01 (A158); not deployed yet._
@@ -214,11 +226,29 @@ The spec lists Phase 4 features (§2) without an order; smallest and most useful
   - [x] Playwright sidecar (`docker/visual`) + runner `site.visual.capture` on `visual-ops` (public URLs only, loopback rewrite); pixelmatch diffs; unit tests for URL prep
   - [x] API: `VisualCheck` / `VisualPage` (migration), before/after around deploys and bulk/auto updates, manual Check now, alert `visual.changed` / `visual.failed` (no auto-rollback), authenticated PNG GET, settings; retention 30 days
   - [x] Web: Monitoring → Visual checks, site Visual checks tab, before/after/diff gallery
+  - [x] **A220 rework (2026-12-14):** Check now compares every page (sitemap + homepage links, per-site cap and include/exclude) on desktop and mobile with a saved per-site baseline (first run creates it); per-page verdict OK / Changed / Broken with plain-language problems (HTTP, blank, error text, missing CSS/JS/images, overflow, layout shift, console and network notes); overall CLEAN only when every page passes; results worst first with Before / After / Diff, Accept as new baseline (audited); `visual.broken` alert for newly broken pages; background run with live status. Migration `20261214150000_visual_checks_all_pages`; the `visual` sidecar image must be rebuilt (deploy-direct does).
+  - [x] **A232 (2026-12-15):** layout shift measured before scrolling and re-checked on a second load (note only, with what moved); deterministic captures (motion frozen, volatile widgets hidden); screenshots are the full page (cap 10000 px, flagged); baseline reset when the screen width changes.
+  - [x] **A233 (2026-12-15):** the verdict comes from a structural fingerprint (landmarks, headings, section text, size, overflow, empty gaps, resources) compared with the baseline using tolerances; pixel diff is review-only evidence; pages are only judged after they fully settle (retry once, else "did not finish loading"); built-in and per-site ignore selectors; layout shift no longer measured.
 - [x] **P4-4.** Monthly site reports (issues + time-to-fix, then updates/backups/security/uptime), PDF export and email. _Done 2026-11-01 (A164 → A165)._
   - [x] Shared: month windows, per-site summary + issue schemas; unit tests
   - [x] API: aggregate from Alert follow-up + AutoUpdateRun / deployments / FullBackup / vulns / malware / integrity / uptime; `SiteReport` (migration `20261101090000`); pdfkit PDF (glance → severity → issues → details); email with attachment; 1st-of-month scheduler; notify `report.ready`
   - [x] Web: Reports in sidebar, one row per site, generate / detail / download PDF / email Admins (+ optional extras)
 - [ ] **P4-5.** Support for hosts other than WP Engine.
+
+## Phase 5 Build Order (A199)
+
+Owner request 2026-12-10. Plan agreed the same day. Nothing goes live until the owner says so. One step at a time, stop and summarise after each.
+
+- [x] **5.1** Organizations + isolation (_done 2026-12-10, A200, not deployed_): `Organization` model, `orgId` on users/sites/plugins/deployments/approvals/audit/alerts/notifications/DNS zones, backfill one Ulix Digital platform org with all existing data; every site lookup and list scoped to the user's org (wrong org = 404); runner jobs carry `orgId` and the vault refuses a credential ref from another org; two-org isolation test suite.
+- [x] **5.2** Company roles and per-company settings (_done 2026-12-10, A201, not deployed_): `OWNER` role (self-approves, like A134, within its org), approvals and notifications per org, `OrgSetting` for per-company settings, IP allowlist Ulix-only, DNS and Drive backups "Coming soon" for companies.
+- [x] **5.3** Companies console (Super Admin) (_done 2026-12-10, A202, not deployed_): invite company (72 h link), plan, status, sites used / limit, custom limit above 25, suspend / resume. Registration page for invited companies with mandatory 2FA.
+- [x] **5.4** Public home page with pricing at `/`; signed-in dashboard moves to `/dashboard` (_done 2026-12-10, A203, not deployed_).
+- [x] **5.5** Stripe billing (test mode first) (_done 2026-12-10, A204, not deployed; not yet tried against Stripe itself_): Checkout, webhook, Billing portal, hard site limit per plan, 7-day grace when payment fails, then read-only; Billing page.
+- [x] **5.6** Per-company runner limits so one company cannot starve the others. (_done 2026-12-10, A205, not deployed_)
+- [x] **5.7** Go-live prep (owner deploys) (_done 2026-12-10, A206: steps in docs/DEPLOY.md "Going live with sister companies"; nothing deployed; how companies pass Cloudflare Access is still the owner's decision_): Stripe live keys and webhook, Cloudflare Access bypass for public pages and the webhook on `ulixops.ulixdigital.com` only.
+
+- [x] **Ops (A217)** Settings → Server health: live host vitals and automatic AWS / OVHcloud detection, macOS style (_done 2026-12-14, not deployed_).
+- [x] **Ops (A231)** Alert follow-up and Jira: ticket button / create on the alert page, "I'm on it" opens and assigns the task, Jira status read back every 3 minutes, Done in Jira fills "Fix reported"; fixed the Jira config save error (long values did not fit one RSA block) (_done 2026-12-15, not deployed_).
 
 ## Coming soon: built-in version control for client sites (owner request 2026-11-01, A153)
 

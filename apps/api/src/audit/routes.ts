@@ -9,14 +9,24 @@ import { authorize, clientIpOf, sessionOf } from "../http/guard";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const EXPORT_LIMIT = 10_000;
 
-/** Filters → Prisma where; null when the email filter matches no user (an empty result). */
-async function whereFor(db: Db, q: AuditQuery): Promise<Prisma.AuditLogWhereInput | null> {
-  const where: Prisma.AuditLogWhereInput = {};
+/**
+ * Filters → Prisma where; null when the email filter matches no user (an empty result).
+ * Always the caller's company only; the platform org also owns the rows from before
+ * companies existed and sign-in attempts without a user (orgId null, A199).
+ */
+async function whereFor(
+  db: Db,
+  q: AuditQuery,
+  org: { id: string; isPlatform: boolean },
+): Promise<Prisma.AuditLogWhereInput | null> {
+  const where: Prisma.AuditLogWhereInput = org.isPlatform
+    ? { OR: [{ orgId: org.id }, { orgId: null }] }
+    : { orgId: org.id };
   if (q.action) where.action = { startsWith: q.action };
   if (q.result) where.result = q.result;
   if (q.email) {
     const user = await db.user.findUnique({ where: { email: normalizeEmail(q.email) } });
-    if (!user) return null;
+    if (!user || user.orgId !== org.id) return null;
     where.userId = user.id;
   }
   if (q.from || q.to) {
@@ -61,7 +71,7 @@ export function auditRouter(deps: { db: Db; now: () => Date }): Router {
 
   async function parse(req: Request) {
     const q = AuditQuery.safeParse(req.query);
-    return q.success ? { q: q.data, where: await whereFor(db, q.data) } : null;
+    return q.success ? { q: q.data, where: await whereFor(db, q.data, sessionOf(req).org) } : null;
   }
 
   router.get("/", async (req, res) => {
@@ -143,7 +153,19 @@ export function alertsRouter(deps: { db: Db; now: () => Date }): Router {
   router.use(authorize("audit.view", deps));
   router.get("/", async (req, res) => {
     const limit = Math.min(Math.max(Number(req.query.limit) || 10, 1), 50);
-    const rows = await db.securityAlert.findMany({ orderBy: { createdAt: "desc" }, take: limit });
+    // SecurityAlert has no orgId: scope by the subject user's company (A199). Alerts without a
+    // user are hub-wide and shown to the platform org only.
+    const org = sessionOf(req).org;
+    const members = (
+      await db.user.findMany({ where: { orgId: org.id }, select: { id: true } })
+    ).map((m) => m.id);
+    const rows = await db.securityAlert.findMany({
+      where: org.isPlatform
+        ? { OR: [{ userId: { in: members } }, { userId: null }] }
+        : { userId: { in: members } },
+      orderBy: { createdAt: "desc" },
+      take: limit,
+    });
     const ids = [...new Set(rows.flatMap((r) => (r.userId ? [r.userId] : [])))];
     const users = new Map(
       (

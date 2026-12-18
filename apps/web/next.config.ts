@@ -27,7 +27,13 @@ const nextConfig: NextConfig = {
     serverActions: {
       bodySizeLimit: "11mb",
       // Cloudflare Tunnel sometimes omits/strips Origin; host still arrives as x-forwarded-host.
-      allowedOrigins: ["ulixops.ulixdigital.com"],
+      allowedOrigins: [
+        "ulixops.ulixdigital.com",
+        // Dev only: opening the app as 127.0.0.1 or from the preview pane changes Origin vs Host.
+        ...(process.env.NODE_ENV === "production"
+          ? []
+          : ["localhost:3000", "127.0.0.1:3000", "[::1]:3000"]),
+      ],
     },
     proxyClientMaxBodySize: "11mb",
     // Don't keep a stale Sites list in the client router after sites are added (live QA).

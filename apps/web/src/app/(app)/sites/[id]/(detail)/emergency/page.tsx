@@ -1,7 +1,7 @@
 // Spec screen 5, Emergency (spec 6.7): actions that work when wp-admin is down, because WP-CLI
 // runs them without loading plugins or the theme (agent decision A54). Restore latest snapshot
 // needs snapshots (Build Order step 8).
-import { can, InventoryResponse } from "@ulixops/shared";
+import { InventoryResponse, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { useId } from "react";
 import { ActionForm } from "@/components/action-form";
@@ -10,6 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Notice } from "@/components/ui/notice";
+import { Select } from "@/components/ui/select";
 import { apiGet } from "@/lib/api";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { timeAgo } from "@/lib/format";
@@ -23,24 +24,43 @@ export const metadata: Metadata = { title: "Emergency · UlixOps" };
 
 function PluginField({ plugins }: { plugins: string[] }) {
   const id = useId();
+  const sorted = [...plugins].sort((x, y) => x.localeCompare(y));
   return (
     <div className="grid gap-1.5">
       <Label htmlFor={`${id}-plugin`}>Plugin (folder name)</Label>
-      <Input
-        id={`${id}-plugin`}
-        name="plugin"
-        required
-        maxLength={100}
-        list={`${id}-active`}
-        autoComplete="off"
-        placeholder="e.g. akismet"
-        className="font-mono"
-      />
-      <datalist id={`${id}-active`}>
-        {plugins.map((name) => (
-          <option key={name} value={name} />
-        ))}
-      </datalist>
+      {sorted.length > 0 ? (
+        <Select
+          id={`${id}-plugin`}
+          name="plugin"
+          required
+          defaultValue=""
+          className="max-w-sm font-mono"
+        >
+          <option value="" disabled>
+            Choose an active plugin…
+          </option>
+          {sorted.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </Select>
+      ) : (
+        <Input
+          id={`${id}-plugin`}
+          name="plugin"
+          required
+          maxLength={100}
+          autoComplete="off"
+          placeholder="e.g. akismet"
+          className="max-w-sm font-mono"
+        />
+      )}
+      <p className="text-xs text-muted-foreground">
+        {sorted.length > 0
+          ? `${sorted.length} active at the last inventory.`
+          : "No inventory yet, so type the plugin's folder name."}
+      </p>
     </div>
   );
 }
@@ -53,9 +73,14 @@ export default async function EmergencyPage({
   searchParams: Promise<{ env?: string | string[] }>;
 }) {
   const { user } = await requireSession();
-  if (!can(user.role, "site.emergency"))
+  if (!canUser(user, "site.emergency"))
     return <NoAccess role={user.role} what="emergency actions" />;
   const site = await loadSite((await params).id);
+  if (site.platform === "CUSTOM") {
+    return (
+      <Notice>Emergency actions use WP-CLI, so they are not available on a custom site.</Notice>
+    );
+  }
   const env = pickEnvironment(site, (await searchParams).env);
   const auth = await apiAuth();
   // Inventory only on SSR so Emergency opens immediately; live SSH runs client-side (A113).
@@ -118,11 +143,6 @@ export default async function EmergencyPage({
                 <input type="hidden" name="action" value="plugin.deactivate" />
                 <input type="hidden" name="emergency" value="true" />
                 <PluginField plugins={active} />
-                {active.length > 0 && (
-                  <p className="text-xs text-muted-foreground">
-                    Active at the last inventory: {active.join(", ")}
-                  </p>
-                )}
               </ActionForm>
             )}
           </CardContent>

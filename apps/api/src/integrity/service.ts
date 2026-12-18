@@ -5,6 +5,7 @@
 import { inScheduleWindow, IntegrityJobResult, type IntegrityCheckView } from "@ulixops/shared";
 import { audit } from "../audit";
 import type { Db } from "../db";
+import { scheduledOrgIds } from "../orgs/settings";
 import type {
   IntegrityCheck,
   IntegrityFinding,
@@ -14,6 +15,7 @@ import type {
 import { autoScanWhere, emailsOf, readSchedule } from "../malware/service";
 import type { SecurityNotifier } from "../notify";
 import { type RunnerClient, RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
+import { sshTargetOf } from "../sites/ssh-target";
 
 /** Core (≤2 min) + plugins (≤5 min) + headroom. */
 const CHECK_TIMEOUT_MS = 9 * 60_000;
@@ -42,7 +44,9 @@ export type CheckRow = IntegrityCheck & {
 export const checkInclude = (withFindings: boolean) =>
   ({
     environment: {
-      include: { site: { select: { id: true, name: true, tags: true, archived: true } } },
+      include: {
+        site: { select: { id: true, name: true, tags: true, archived: true, orgId: true } },
+      },
     },
     _count: { select: { findings: { where: { ignored: false } } } },
     ...(withFindings
@@ -189,14 +193,7 @@ async function runCheck(
     raw = await deps.runner.run(
       {
         type: "site.integrity",
-        target: {
-          host: env.sshHost,
-          port: env.sshPort,
-          user: env.sshUser,
-          wpPath: env.wpPath,
-          credentialRef: env.credentialRef,
-          hostKey,
-        },
+        target: sshTargetOf({ ...env, hostKey }),
       },
       CHECK_TIMEOUT_MS,
     );
@@ -307,12 +304,13 @@ async function restatus(db: Db, checkId: string): Promise<void> {
 export async function markChangeSafe(
   deps: IntegrityDeps,
   findingId: string,
+  scope: Prisma.SiteWhereInput,
   reason: string,
   actor: { userId: string; ip: string | null },
 ): Promise<{ ok: boolean }> {
   const { db, now } = deps;
-  const finding = await db.integrityFinding.findUnique({
-    where: { id: findingId },
+  const finding = await db.integrityFinding.findFirst({
+    where: { id: findingId, check: { environment: { site: scope } } },
     include: {
       check: { include: { environment: { select: { id: true, kind: true, siteId: true } } } },
     },
@@ -400,11 +398,12 @@ export async function markChangeSafe(
 export async function removeChangeRule(
   deps: IntegrityDeps,
   ruleId: string,
+  scope: Prisma.SiteWhereInput,
   actor: { userId: string; ip: string | null },
 ): Promise<{ ok: boolean }> {
   const { db, now } = deps;
-  const rule = await db.integrityIgnore.findUnique({
-    where: { id: ruleId },
+  const rule = await db.integrityIgnore.findFirst({
+    where: { id: ruleId, environment: { site: scope } },
     include: { environment: { select: { kind: true, siteId: true } } },
   });
   if (!rule) return { ok: false };
@@ -444,10 +443,14 @@ export async function removeChangeRule(
 // ---- Daily schedule ------------------------------------------------------------------------
 
 /** The covered environment most overdue for its daily check, if any. */
-export async function nextDueIntegrityEnv(db: Db, at: Date): Promise<EnvWithSite | null> {
-  const schedule = await readSchedule(db);
+export async function nextDueIntegrityEnv(
+  db: Db,
+  at: Date,
+  orgId: string,
+): Promise<EnvWithSite | null> {
+  const schedule = await readSchedule(db, orgId);
   const envs = await db.siteEnvironment.findMany({
-    where: { ...autoScanWhere(schedule), integrityChecks: { none: { status: "RUNNING" } } },
+    where: { ...autoScanWhere(schedule, orgId), integrityChecks: { none: { status: "RUNNING" } } },
     include: {
       site: { select: { id: true, name: true } },
       integrityChecks: {
@@ -479,12 +482,19 @@ export async function dispatchIntegrity(deps: IntegrityDeps): Promise<void> {
   const { db, now } = deps;
   const at = now();
   await expireStaleChecks(db, at);
-  const schedule = await readSchedule(db);
-  if (!schedule.enabled || !schedule.integrityEnabled || !inScheduleWindow(schedule, at)) return;
   if ((await db.integrityCheck.count({ where: { status: "RUNNING" } })) > 0) return;
   if ((await db.malwareScan.count({ where: { status: "RUNNING" } })) > 0) return;
   if ((await db.fullBackup.count({ where: { status: "RUNNING" } })) > 0) return;
   if ((await db.fullRestore.count({ where: { status: "RUNNING" } })) > 0) return;
-  const env = await nextDueIntegrityEnv(db, at);
-  if (env) await startIntegrityCheck(deps, env, { userId: null, ip: null });
+  // Each company has its own schedule (A199); the first company with a due site goes next.
+  for (const orgId of await scheduledOrgIds(db, at)) {
+    const schedule = await readSchedule(db, orgId);
+    if (!schedule.enabled || !schedule.integrityEnabled || !inScheduleWindow(schedule, at))
+      continue;
+    const env = await nextDueIntegrityEnv(db, at, orgId);
+    if (env) {
+      await startIntegrityCheck(deps, env, { userId: null, ip: null });
+      return;
+    }
+  }
 }

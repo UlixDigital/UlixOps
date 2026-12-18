@@ -13,7 +13,7 @@ import {
   type VulnFindingView,
 } from "@ulixops/shared";
 import type { z } from "zod";
-import { SiteList } from "@ulixops/shared";
+import type { SiteList } from "@ulixops/shared";
 
 type Sites = z.infer<typeof SiteList>;
 
@@ -297,4 +297,33 @@ export function countByLabel<T>(
 export function auditCategory(action: string): string {
   const i = action.indexOf(".");
   return i > 0 ? action.slice(0, i) : action;
+}
+
+const ACTION_WORDS: Record<string, string> = {
+  "auth.login": "Signed in",
+  "auth.logout": "Signed out",
+  "user.invite": "Invited a person",
+  "user.update": "Changed a person's details",
+  "user.access.change": "Changed what a person may do",
+  "user.reset_2fa": "Reset someone's 2FA",
+  "user.super_admin.grant": "Made someone a Super Admin",
+  "user.super_admin.revoke": "Removed a Super Admin",
+  "site.test": "Tested a site connection",
+  "inventory.refresh": "Refreshed a site's software list",
+  "health.check": "Ran a health check",
+  "plugin.update": "Updated a plugin",
+  "dns.change": "Changed a DNS record",
+  "rbac.denied": "Blocked an action (no permission)",
+};
+
+/** A plain-English line for an audit action code, e.g. `user.access.change`. */
+export function humanAction(action: string): string {
+  const known = ACTION_WORDS[action];
+  if (known) return known;
+  const words = action
+    .replace(/\.(result|success|failed)$/, "")
+    .split(/[._]/)
+    .filter(Boolean)
+    .join(" ");
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : action;
 }

@@ -1,6 +1,7 @@
 // Alert follow-up (agent decision A158): every notification belongs to one Alert, which tracks
 // who saw it, who took it, what they did and whether the fix held. Super Admins see the report.
 import { z } from "zod";
+import { JiraAssignOutcome, JiraCommentView, JiraKey, JiraStatusCategory } from "./integrations";
 import { NotificationEvent, NotificationSeverity } from "./notifications";
 
 const id = z.string().regex(/^[a-z0-9]{1,64}$/);
@@ -29,7 +30,7 @@ export const ALERT_STATUS_LABELS: Record<AlertStatus, string> = {
   ACKNOWLEDGED: "In progress",
   RESOLVED: "Fixed, awaiting check",
   VERIFIED: "Fix confirmed",
-  AUTO_CLEARED: "Cleared on its own",
+  AUTO_CLEARED: "Cleared by system",
 };
 
 export const AlertResolution = z.enum(["FIXED", "FALSE_POSITIVE", "NO_ACTION_NEEDED"]);
@@ -81,6 +82,12 @@ export const INFO_ALERT_KINDS: readonly NotificationEvent[] = [
   "uptime.up",
   /** Awareness only — expected when you sign in from a new browser/device (A175). */
   "security.NEW_DEVICE_LOGIN",
+  /** Awareness only: an Admin role was granted on purpose, there is nothing to fix (A230). */
+  "security.ADMIN_ROLE_GRANTED",
+  /** Awareness only: the lockout is the protection working and clears itself (A230). */
+  "security.ACCOUNT_LOCKED",
+  /** Awareness only: a 2FA reset is done by an Admin on purpose and is audited (A230). */
+  "security.TWO_FACTOR_RESET",
   /** Monthly report ready — download, not a problem to fix (A176). */
   "report.ready",
   /** Audit trail that a Super Admin self-approved; not a ticket (A176). */
@@ -184,7 +191,7 @@ export const ALERT_EVENT_LABELS: Record<AlertEventType, string> = {
   RESOLVED: "Reported a fix",
   CONFIRMED: "Fix confirmed",
   REJECTED: "Fix rejected: still broken",
-  AUTO_CLEARED: "Cleared on its own",
+  AUTO_CLEARED: "Cleared by system",
   REOPENED: "Reopened",
 };
 
@@ -220,6 +227,8 @@ export const AlertBrief = z.object({
   actionable: z.boolean(),
   autoVerify: z.boolean(),
   occurrences: z.number().int().positive(),
+  /** The Jira task already opened for it; repeats are counted on the alert, not announced. */
+  jiraKey: JiraKey.nullable(),
   ownerName: z.string().nullable(),
   ownerIsMe: z.boolean(),
   resolvedByName: z.string().nullable(),
@@ -230,6 +239,23 @@ export const AlertBrief = z.object({
   lastRejectNote: z.string().nullable(),
 });
 export type AlertBrief = z.infer<typeof AlertBrief>;
+
+/** The Jira task of an alert (A216, A231): what the hub last read from Jira. */
+export const AlertJira = z.object({
+  key: JiraKey,
+  /** `<jira site>/browse/<KEY>`; null when Jira isn't set up (or can't be read) right now. */
+  url: z.string().max(300).nullable(),
+  status: z.string().nullable(),
+  statusCategory: JiraStatusCategory.nullable(),
+  assignee: z.string().nullable(),
+  /** When the task last changed in Jira. */
+  updatedAt: iso.nullable(),
+  /** When UlixOps last read it; null = not yet. */
+  syncedAt: iso.nullable(),
+  /** Why the task has no assignee although someone took the alert; null = nothing to say. */
+  assignNote: JiraAssignOutcome.exclude(["assigned"]).nullable(),
+});
+export type AlertJira = z.infer<typeof AlertJira>;
 
 export const AlertRow = z.object({
   id,
@@ -248,6 +274,7 @@ export const AlertRow = z.object({
   resolvedAt: iso.nullable(),
   closedAt: iso.nullable(),
   reopenCount: z.number().int().nonnegative(),
+  jira: AlertJira.nullable(),
 });
 export type AlertRow = z.infer<typeof AlertRow>;
 
@@ -303,6 +330,8 @@ export const AlertTrackingReport = z.object({
 export type AlertTrackingReport = z.infer<typeof AlertTrackingReport>;
 
 export const AlertDetail = z.object({
+  /** Jira is set up and this company may use it, so a missing task can be created. */
+  jiraAvailable: z.boolean(),
   alert: AlertRow.extend({
     body: z.string(),
     actionable: z.boolean(),
@@ -338,6 +367,10 @@ export const AlertDetail = z.object({
       createdAt: iso,
     }),
   ),
+  /** Comments on the alert's Jira task, newest first; empty when none or Jira is unreachable. */
+  jiraComments: z.array(JiraCommentView).default([]),
+  /** Tickets already opened for other alerts with this same title, which this alert could share. */
+  jiraSuggestions: z.array(JiraKey).max(5).default([]),
   /** Audit rows on the alert's sites (or by its fixer) while it was being handled. */
   evidence: z.array(
     z.object({
@@ -349,6 +382,9 @@ export const AlertDetail = z.object({
     }),
   ),
 });
+export const LinkJiraRequest = z.object({ key: JiraKey });
+export type LinkJiraRequest = z.infer<typeof LinkJiraRequest>;
+
 export type AlertDetail = z.infer<typeof AlertDetail>;
 
 // In-app alert centre rows (Build Order step 11) with their follow-up state.

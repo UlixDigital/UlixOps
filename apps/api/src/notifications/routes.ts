@@ -17,6 +17,7 @@ import {
 } from "@ulixops/shared";
 import { type Request, type Response, Router } from "express";
 import { acknowledgeAlert, type FollowupResult, markSeen, resolveAlert } from "../alerts/followup";
+import type { AlertJiraService } from "../alerts/jira";
 import { audit } from "../audit";
 import type { Db } from "../db";
 import type { Alert } from "../generated/prisma/client";
@@ -26,8 +27,13 @@ import { readNotificationPrefs, writeNotificationPrefs } from "./prefs";
 export interface NotificationRouteDeps {
   db: Db;
   now: () => Date;
-  configured: { email: boolean; slack: boolean };
+  configured: () => Promise<{ email: boolean; jira: boolean }>;
+  /** Jira tickets of alerts (A231); absent = no runner. */
+  jira?: AlertJiraService;
 }
+
+/** How long "I'm on it" waits for Jira before answering; the work carries on in the background. */
+const JIRA_WAIT_MS = 10_000;
 
 export function notificationsRouter(deps: NotificationRouteDeps): Router {
   const { db, now } = deps;
@@ -112,8 +118,13 @@ export function notificationsRouter(deps: NotificationRouteDeps): Router {
     req: Request,
     res: Response,
     action: "alert.acknowledge" | "alert.resolve",
-    run: (alertId: string, user: { id: string; canTrack: boolean }) => Promise<FollowupResult>,
+    run: (
+      alertId: string,
+      user: { id: string; orgId: string; canTrack: boolean },
+    ) => Promise<FollowupResult>,
     meta: Record<string, string> = {},
+    /** Runs after a successful step; what it returns goes back under `jira`. */
+    after?: (alertId: string, user: { id: string; orgId: string }) => Promise<unknown>,
   ) {
     const id = RecordId.safeParse(req.params.alertId);
     if (!id.success) {
@@ -121,7 +132,11 @@ export function notificationsRouter(deps: NotificationRouteDeps): Router {
       return;
     }
     const { user } = sessionOf(req);
-    const result = await run(id.data, { id: user.id, canTrack: can(user.role, "alerts.track") });
+    const result = await run(id.data, {
+      id: user.id,
+      orgId: user.orgId,
+      canTrack: can(user.role, "alerts.track"),
+    });
     await audit(
       db,
       {
@@ -144,12 +159,46 @@ export function notificationsRouter(deps: NotificationRouteDeps): Router {
         .json({ error: result.error });
       return;
     }
-    res.json({ ok: true });
+    const extra = after ? await after(id.data, user).catch(() => undefined) : undefined;
+    res.json({ ok: true, ...(extra === undefined ? {} : { jira: extra }) });
+  }
+
+  /**
+   * "I'm on it" opens the alert's Jira task if there is none and assigns it to the person
+   * (A231). Waits a few seconds so the answer can say how the assignment went; Jira being
+   * slow or down never blocks taking the alert.
+   */
+  async function openTicketFor(
+    req: Request,
+    alertId: string,
+    user: { id: string; orgId: string },
+  ): Promise<unknown> {
+    const jira = deps.jira;
+    if (!jira) return undefined;
+    const work = jira.ensureTicket(alertId, {
+      orgId: user.orgId,
+      actor: { id: user.id, orgId: user.orgId, ip: clientIpOf(req) },
+    });
+    const result = await Promise.race([
+      work,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), JIRA_WAIT_MS).unref()),
+    ]);
+    if (!result) return { pending: true };
+    return result.ok
+      ? { key: result.key, created: result.created, assign: result.assign }
+      : result.error === "not_available" || result.error === "not_actionable"
+        ? undefined
+        : { error: result.error };
   }
 
   router.post("/alerts/:alertId/acknowledge", authorize("notifications.view", deps), (req, res) =>
-    followup(req, res, "alert.acknowledge", (alertId, user) =>
-      acknowledgeAlert(db, alertId, user, now()),
+    followup(
+      req,
+      res,
+      "alert.acknowledge",
+      (alertId, user) => acknowledgeAlert(db, alertId, user, now()),
+      {},
+      (alertId, user) => openTicketFor(req, alertId, user),
     ),
   );
 
@@ -165,13 +214,28 @@ export function notificationsRouter(deps: NotificationRouteDeps): Router {
       "alert.resolve",
       (alertId, user) => resolveAlert(db, alertId, user, body.data, now()),
       { resolution: body.data.resolution, fixAction: body.data.fixAction },
+      async (alertId, user) => {
+        void deps.jira
+          ?.comment(alertId, `UlixOps: the fix was reported. ${body.data.note}`, {
+            id: user.id,
+            orgId: user.orgId,
+            ip: clientIpOf(req),
+          })
+          .catch(() => undefined);
+        return undefined;
+      },
     );
   });
 
-  router.get("/prefs", authorize("settings.manage", deps), async (_req, res) => {
+  // Each company chooses which events reach its admins by email (A199). The single Jira
+  // project is Ulix Digital's, so Jira shows as not set up for every other company.
+  router.get("/prefs", authorize("settings.manage", deps), async (req, res) => {
+    const { user, org } = sessionOf(req);
     const view: NotificationPrefsView = {
-      prefs: await readNotificationPrefs(db),
-      configured: deps.configured,
+      prefs: await readNotificationPrefs(db, user.orgId),
+      configured: org.isPlatform
+        ? await deps.configured()
+        : { ...(await deps.configured()), jira: false },
     };
     res.json(view);
   });
@@ -183,8 +247,8 @@ export function notificationsRouter(deps: NotificationRouteDeps): Router {
       return;
     }
     const { user } = sessionOf(req);
-    const before = await readNotificationPrefs(db);
-    const after = await writeNotificationPrefs(db, body.data, user.id);
+    const before = await readNotificationPrefs(db, user.orgId);
+    const after = await writeNotificationPrefs(db, user.orgId, body.data, user.id);
     await audit(
       db,
       {
@@ -198,7 +262,7 @@ export function notificationsRouter(deps: NotificationRouteDeps): Router {
     );
     const view: NotificationPrefsView = {
       prefs: after,
-      configured: deps.configured,
+      configured: await deps.configured(),
     };
     res.json(view);
   });
@@ -238,6 +302,7 @@ async function alertBriefs(db: Db, alerts: Alert[], viewerId: string) {
       actionable: a.actionable,
       autoVerify: isAutoVerifiedKind(a.kind),
       occurrences: a.occurrences,
+      jiraKey: a.jiraKey,
       ownerName: a.ownerId ? (names.get(a.ownerId) ?? null) : null,
       ownerIsMe: a.ownerId === viewerId,
       resolvedByName: a.resolvedById ? (names.get(a.resolvedById) ?? null) : null,

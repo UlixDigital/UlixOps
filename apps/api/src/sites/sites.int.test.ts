@@ -92,6 +92,7 @@ describe.runIf(TEST_DATABASE_URL)("sites, approvals and credentials (Postgres)",
       post: (path: string, body: object = {}) => set(request(app).post(path)).send(body),
       patch: (path: string, body: object) => set(request(app).patch(path)).send(body),
       put: (path: string, body: object) => set(request(app).put(path)).send(body),
+      delete: (path: string) => set(request(app).delete(path)),
     };
   };
   const make = (role: "ADMIN" | "DEVELOPER" | "VIEWER", email?: string) =>
@@ -340,6 +341,7 @@ describe.runIf(TEST_DATABASE_URL)("sites, approvals and credentials (Postgres)",
         {
           type: "site.test",
           target: {
+            vaultScope: "platform",
             host: production.sshHost,
             port: 22,
             user: "shop",
@@ -464,7 +466,7 @@ describe.runIf(TEST_DATABASE_URL)("sites, approvals and credentials (Postgres)",
         ],
       });
       const res = await as(admin.token).get("/credentials").expect(200);
-      expect(jobs).toEqual([{ type: "credentials.list" }]);
+      expect(jobs).toEqual([{ type: "credentials.list", vaultScope: "platform" }]);
       expect(res.body.credentials).toEqual([
         expect.objectContaining({
           name: "SHOP_SSH_KEY",
@@ -493,7 +495,9 @@ describe.runIf(TEST_DATABASE_URL)("sites, approvals and credentials (Postgres)",
         name: "SHOP_SSH_KEY",
         publicKey: "ssh-ed25519 AAAAC3Nza ulixops:SHOP_SSH_KEY",
       });
-      expect(jobs).toEqual([{ type: "credentials.create", name: "SHOP_SSH_KEY" }]);
+      expect(jobs).toEqual([
+        { type: "credentials.create", vaultScope: "platform", name: "SHOP_SSH_KEY" },
+      ]);
       expect(await lastAudit("credential.create")).toMatchObject({
         userId: admin.user.id,
         meta: { name: "SHOP_SSH_KEY" },
@@ -506,6 +510,46 @@ describe.runIf(TEST_DATABASE_URL)("sites, approvals and credentials (Postgres)",
         .post("/credentials", { name: "SHOP_SSH_KEY" })
         .expect(409);
       expect(taken.body.error).toBe("name_taken");
+    });
+
+    it("reveals a public key and deletes only when unused (A189)", async () => {
+      const admin = await make("ADMIN");
+      const dev = await make("DEVELOPER");
+      await createSite(admin.token);
+
+      answer = async () => ({
+        name: "SHOP_SSH_KEY",
+        publicKey: "ssh-ed25519 AAAAC3Nza ulixops:SHOP_SSH_KEY",
+      });
+      await as(dev.token).get("/credentials/SHOP_SSH_KEY/public-key").expect(403);
+      const shown = await as(admin.token).get("/credentials/SHOP_SSH_KEY/public-key").expect(200);
+      expect(shown.body).toEqual({
+        name: "SHOP_SSH_KEY",
+        publicKey: "ssh-ed25519 AAAAC3Nza ulixops:SHOP_SSH_KEY",
+      });
+      expect(jobs).toEqual([
+        { type: "credentials.publicKey", vaultScope: "platform", name: "SHOP_SSH_KEY" },
+      ]);
+      expect(await lastAudit("credential.public_key")).toMatchObject({
+        userId: admin.user.id,
+        meta: { name: "SHOP_SSH_KEY" },
+      });
+
+      jobs = [];
+      const inUse = await as(admin.token).delete("/credentials/SHOP_SSH_KEY").expect(409);
+      expect(inUse.body.error).toBe("credential_in_use");
+      expect(jobs).toEqual([]);
+
+      answer = async () => ({ ok: true });
+      const removed = await as(admin.token).delete("/credentials/UNUSED_KEY").expect(200);
+      expect(removed.body).toEqual({ ok: true });
+      expect(jobs).toEqual([
+        { type: "credentials.delete", vaultScope: "platform", name: "UNUSED_KEY" },
+      ]);
+      expect(await lastAudit("credential.delete")).toMatchObject({
+        userId: admin.user.id,
+        meta: { name: "UNUSED_KEY" },
+      });
     });
   });
 

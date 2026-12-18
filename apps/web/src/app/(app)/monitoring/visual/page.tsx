@@ -2,6 +2,7 @@
 import { isAdminRole, isClientViewer, VisualOverview } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
+import { buttonVariants } from "@/components/ui/button";
 import { NoAccess } from "@/components/no-access";
 import { Card } from "@/components/ui/card";
 import { Notice } from "@/components/ui/notice";
@@ -15,9 +16,12 @@ import { VisualSettingsForm } from "./settings-form";
 export const metadata: Metadata = { title: "Visual checks · UlixOps" };
 
 const STATUS_TONE: Record<string, string> = {
-  CLEAN: "text-emerald-700 dark:text-emerald-400",
-  CHANGED: "text-amber-700 dark:text-amber-400",
+  CLEAN: "text-success",
+  CHANGED: "text-warning",
+  BROKEN: "text-destructive",
   FAILED: "text-destructive",
+  CAPTURING_AFTER: "text-muted-foreground",
+  PENDING: "text-muted-foreground",
   SKIPPED: "text-muted-foreground",
 };
 
@@ -34,8 +38,9 @@ export default async function VisualChecksPage() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Monitoring</h1>
         <p className="text-sm text-muted-foreground">
-          Before and after screenshots of each site&apos;s public pages around deploys and updates.
-          A pixel diff highlights what changed; it alerts but does not roll back.
+          Every public page of each site, on desktop and mobile: broken pages, missing images, CSS
+          or scripts, console errors, overflow on phones and pixel changes against a saved baseline.
+          Runs on Check now and around deploys and updates; it alerts but never rolls back.
         </p>
       </div>
       <MonitoringTabs active="/monitoring/visual" />
@@ -48,8 +53,9 @@ export default async function VisualChecksPage() {
         <Notice tone="error">Visual checks couldn&apos;t be loaded. Refresh the page.</Notice>
       </div>
     );
-  const { recent, changedOpen, checkedToday, settings } = res.data;
+  const { recent, changedOpen, brokenOpen, checkedToday, settings } = res.data;
   const tiles = [
+    { label: "Broken (latest checks)", value: String(brokenOpen) },
     { label: "Changed (open)", value: String(changedOpen) },
     { label: "Checked today", value: String(checkedToday) },
     { label: "On deploys/updates", value: settings.enabled ? "On" : "Off" },
@@ -59,7 +65,7 @@ export default async function VisualChecksPage() {
   return (
     <div className="grid gap-4">
       {header}
-      <section aria-label="Visual summary" className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <section aria-label="Visual summary" className="grid grid-cols-2 gap-3 md:grid-cols-5">
         {tiles.map((t) => (
           <Card key={t.label} className="p-4">
             <p className="text-xs text-muted-foreground">{t.label}</p>
@@ -74,7 +80,8 @@ export default async function VisualChecksPage() {
         <div className="border-b px-4 py-3">
           <h2 className="text-sm font-medium">Recent checks</h2>
           <p className="text-xs text-muted-foreground">
-            Homepage and Settings → Health check extra paths. Click a row for before / after / diff.
+            Pages come from the sitemap and homepage links (set per site on its Visual checks tab).
+            Click a row for the page-by-page results.
           </p>
         </div>
         {recent.length === 0 ? (
@@ -100,7 +107,7 @@ export default async function VisualChecksPage() {
                     <td className="px-4 py-2">
                       <Link
                         href={`/monitoring/visual/${c.id}`}
-                        className="font-medium text-primary hover:underline"
+                        className={buttonVariants({ variant: "outline", size: "sm" })}
                       >
                         {c.siteName}
                       </Link>
@@ -115,10 +122,23 @@ export default async function VisualChecksPage() {
                       {c.trigger.replace("_", " ")}
                     </td>
                     <td className={cn("px-4 py-2 font-medium", STATUS_TONE[c.status] ?? "")}>
-                      {c.status}
-                      {c.changedPages > 0 ? (
+                      {c.status === "PENDING" || c.status === "CAPTURING_AFTER"
+                        ? "RUNNING"
+                        : c.status}
+                      {c.brokenPages + c.changedPages > 0 ? (
                         <span className="ml-1 text-xs font-normal">
-                          ({c.changedPages}/{c.pageCount})
+                          (
+                          {[
+                            c.brokenPages ? `${c.brokenPages} broken` : "",
+                            c.changedPages ? `${c.changedPages} changed` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(", ")}{" "}
+                          of {c.pageCount})
+                        </span>
+                      ) : c.pageCount > 0 ? (
+                        <span className="ml-1 text-xs font-normal text-muted-foreground">
+                          ({c.pageCount} pages)
                         </span>
                       ) : null}
                     </td>

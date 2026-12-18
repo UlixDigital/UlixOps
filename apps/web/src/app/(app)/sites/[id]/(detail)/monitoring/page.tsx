@@ -1,6 +1,6 @@
 // Spec screen 5, Uptime & SSL tab [P3]: this site's uptime (P3-2, A149), certificates and
 // domain (P3-1, A148).
-import { can, SiteExpiryView, SiteUptimeView } from "@ulixops/shared";
+import { SiteExpiryView, SiteUptimeView, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { checkSiteExpiryAction } from "@/app/(app)/monitoring/actions";
@@ -27,8 +27,8 @@ export default async function SiteMonitoringPage({ params }: { params: Promise<{
     apiGet(`/sites/${site.id}/expiry`, SiteExpiryView, auth),
     apiGet(`/sites/${site.id}/uptime`, SiteUptimeView, auth),
   ]);
-  const canCheck = can(user.role, "sites.refresh") && !site.archived;
-  const canManage = can(user.role, "settings.manage");
+  const canCheck = canUser(user, "sites.refresh") && !site.archived;
+  const canManage = canUser(user, "settings.manage");
   const uptimeCard = (
     <UptimeCard
       siteId={site.id}
@@ -40,7 +40,7 @@ export default async function SiteMonitoringPage({ params }: { params: Promise<{
   if (!res.ok)
     return (
       <div className="grid gap-4">
-        {uptime.ok && uptime.data.status.running && <LiveRefresh intervalMs={3_000} />}
+        <LiveRefresh intervalMs={uptime.ok && uptime.data.status.running ? 3_000 : 15_000} />
         {uptimeCard}
         <Notice tone="error">
           SSL and domain status couldn&apos;t be loaded. Refresh the page.
@@ -51,9 +51,9 @@ export default async function SiteMonitoringPage({ params }: { params: Promise<{
 
   return (
     <div className="grid gap-4">
-      {(status.running || (uptime.ok && uptime.data.status.running)) && (
-        <LiveRefresh intervalMs={3_000} />
-      )}
+      <LiveRefresh
+        intervalMs={status.running || (uptime.ok && uptime.data.status.running) ? 3_000 : 15_000}
+      />
       {uptimeCard}
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">

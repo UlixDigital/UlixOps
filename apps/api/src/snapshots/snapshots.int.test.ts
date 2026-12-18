@@ -1,7 +1,4 @@
 // Quick snapshots: create / list / restore / update / retention (real Postgres, stub runner).
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import type { RunnerJob } from "@ulixops/shared";
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -39,13 +36,22 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
   };
   let jobs: RunnerJob[] = [];
   let answer: (job: RunnerJob) => Promise<unknown> = async () => ({});
+  /** Drive file ids the hub asked the runner to delete, and whether Drive refuses to. */
+  let driveDeletes: string[] = [];
+  let driveRefusesDelete = false;
   const runner: RunnerClient = {
     run: async (job) => {
       jobs.push(job);
+      if (job.type === "drive.delete") {
+        if (driveRefusesDelete) return { deleted: [], failed: job.fileIds };
+        driveDeletes.push(...job.fileIds);
+        return { deleted: job.fileIds, failed: [] };
+      }
       return answer(job);
     },
   };
-  let storeDir = "";
+  /** Quick snapshots live only on Drive (A211): a location is `drive:<fileId>`. */
+  const driveLocation = (backupId: string) => `drive:file${backupId}`;
   let store: SnapshotStore;
   let app: ReturnType<typeof createApp>;
 
@@ -65,8 +71,9 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
     await resetData(ownerUrl);
     alerts = [];
     jobs = [];
-    storeDir = await mkdtemp(path.join(tmpdir(), "ulixops-snap-"));
-    store = new SnapshotStore(storeDir);
+    driveDeletes = [];
+    driveRefusesDelete = false;
+    store = new SnapshotStore(runner);
     app = createApp({
       auth,
       db,
@@ -90,7 +97,7 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
       put: (path: string, body: object = {}) => set(request(app).put(path)).send(body),
     };
   };
-  const make = (role: "ADMIN" | "DEVELOPER" | "VIEWER") =>
+  const make = (role: "SUPER_ADMIN" | "ADMIN" | "DEVELOPER" | "VIEWER") =>
     userWithSession(db, role, { sessionSecret: SECRET, now: NOW });
 
   async function siteWithPin() {
@@ -115,13 +122,7 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
     const { admin, siteId } = await siteWithPin();
     answer = async (job) => {
       if (job.type !== "site.snapshot") throw new Error(`unexpected ${job.type}`);
-      const location = store.locationFor(job.backupId);
-      const file = path.join(storeDir, location);
-      await mkdir(path.dirname(file), { recursive: true });
-      await writeFile(file, Buffer.from("encrypted-bytes"), {
-        flag: "wx",
-        mode: 0o640,
-      });
+      const location = driveLocation(job.backupId);
       return {
         hostKeyMismatch: false,
         ok: true,
@@ -169,9 +170,6 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
 
     answer = async (job) => {
       if (job.type === "site.snapshot") {
-        const file = path.join(storeDir, store.locationFor(job.backupId));
-        await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(file, Buffer.from("x"), { flag: "wx" });
         return {
           hostKeyMismatch: false,
           ok: true,
@@ -180,7 +178,7 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
           includesDb: false,
           sha256: "b".repeat(64),
           sizeBytes: 1,
-          location: store.locationFor(job.backupId),
+          location: driveLocation(job.backupId),
           detail: "ok",
           durationMs: 1,
         };
@@ -266,9 +264,6 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
     answer = async (job) => {
       if (job.type === "site.snapshot") {
         snapCount += 1;
-        const file = path.join(storeDir, store.locationFor(job.backupId));
-        await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(file, Buffer.from("x"), { flag: "wx" });
         expect(job.includeDb).toBe(true); // major bump 5 → 6
         return {
           hostKeyMismatch: false,
@@ -278,7 +273,7 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
           includesDb: true,
           sha256: "c".repeat(64),
           sizeBytes: 1,
-          location: store.locationFor(job.backupId),
+          location: driveLocation(job.backupId),
           detail: "snap",
           durationMs: 1,
         };
@@ -327,5 +322,161 @@ describe.runIf(TEST_DATABASE_URL)("quick snapshots (Postgres)", () => {
     expect(snapCount).toBe(1);
     expect(res.body.backup.status).toBe("READY");
     expect(res.body.updateJob.status).toBe("SUCCEEDED");
+  });
+
+  async function readySnapshot(siteId: string, location: string, expiresAt: Date) {
+    const env = await db.siteEnvironment.findFirstOrThrow({ where: { siteId } });
+    return db.backup.create({
+      data: {
+        siteId,
+        environmentId: env.id,
+        kind: "QUICK_SNAPSHOT",
+        status: "READY",
+        pluginName: "hello",
+        pluginVersion: "1.0",
+        includesDb: false,
+        location,
+        sha256: "c".repeat(64),
+        sizeBytes: 11,
+        encrypted: true,
+        expiresAt,
+        createdAt: NOW,
+      },
+    });
+  }
+
+  it("lets only a Super Admin delete hub quick snapshots, removing them from Drive (A188, A211)", async () => {
+    const { admin, siteId } = await siteWithPin();
+    const week = new Date(NOW.getTime() + 7 * 86_400_000);
+    const a = await readySnapshot(siteId, "drive:fileAAAAA", week);
+    const b = await readySnapshot(siteId, "drive:fileBBBBB", week);
+
+    const denied = await as(admin.token).post("/backups/delete", { ids: [a.id] });
+    expect(denied.status).toBe(403);
+    expect(driveDeletes).toEqual([]);
+
+    const superAdmin = await make("SUPER_ADMIN");
+    const first = await as(superAdmin.token).post("/backups/delete", { ids: [a.id] });
+    expect(first.status).toBe(200);
+    expect(first.body).toEqual({ deleted: 1, skipped: 0 });
+    expect(await db.backup.findUnique({ where: { id: a.id } })).toBeNull();
+    expect(driveDeletes).toEqual(["fileAAAAA"]);
+
+    // Drive refuses: the row stays, so no copy is forgotten on Drive.
+    driveRefusesDelete = true;
+    const refused = await as(superAdmin.token).post("/backups/delete", { ids: [b.id] });
+    expect(refused.body).toEqual({ deleted: 0, skipped: 1 });
+    expect(await db.backup.findUnique({ where: { id: b.id } })).not.toBeNull();
+    driveRefusesDelete = false;
+
+    const second = await as(superAdmin.token).post("/backups/delete", {
+      ids: [b.id, "missingid000000000000000000"],
+    });
+    expect(second.status).toBe(200);
+    expect(second.body).toEqual({ deleted: 1, skipped: 1 });
+    expect(driveDeletes).toEqual(["fileAAAAA", "fileBBBBB"]);
+
+    const audit = await db.auditLog.findFirstOrThrow({
+      where: { action: "snapshots.quick.delete" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(audit.result).toBe("success");
+  });
+
+  it("retention deletes expired snapshots from Drive and retries when Drive is down (A211)", async () => {
+    const { admin, siteId } = await siteWithPin();
+    const old = await readySnapshot(siteId, "drive:fileOLDOLD", new Date(NOW.getTime() - 1000));
+    const legacy = await readySnapshot(
+      siteId,
+      `quick/${"a".repeat(20)}.bin`,
+      new Date(NOW.getTime() - 1000),
+    );
+    const fresh = await readySnapshot(
+      siteId,
+      "drive:fileFRESH",
+      new Date(NOW.getTime() + 86_400_000),
+    );
+    const list = () => as(admin.token).get(`/sites/${siteId}/environments/production/snapshots`);
+
+    driveRefusesDelete = true;
+    expect((await list()).status).toBe(200);
+    expect((await db.backup.findUniqueOrThrow({ where: { id: old.id } })).status).toBe("READY");
+    // Old local rows have nothing on Drive: they expire straight away.
+    expect((await db.backup.findUniqueOrThrow({ where: { id: legacy.id } })).status).toBe(
+      "EXPIRED",
+    );
+
+    driveRefusesDelete = false;
+    expect((await list()).status).toBe(200);
+    expect((await db.backup.findUniqueOrThrow({ where: { id: old.id } })).status).toBe("EXPIRED");
+    expect((await db.backup.findUniqueOrThrow({ where: { id: fresh.id } })).status).toBe("READY");
+    expect(driveDeletes).toEqual(["fileOLDOLD"]);
+  });
+
+  it("won't restore a snapshot saved before they moved to Drive (old local location)", async () => {
+    const { admin, siteId } = await siteWithPin();
+    const legacy = await readySnapshot(
+      siteId,
+      `quick/${"a".repeat(20)}.bin`,
+      new Date(NOW.getTime() + 86_400_000),
+    );
+    const res = await as(admin.token).post(
+      `/sites/${siteId}/environments/production/snapshots/${legacy.id}/restore`,
+    );
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe("snapshot_missing");
+    expect(jobs.filter((j) => j.type === "site.snapshot.restore")).toEqual([]);
+  });
+
+  it("blocks the plugin update when the snapshot can't be saved to Drive (A211)", async () => {
+    const { admin, siteId } = await siteWithPin();
+    const env = await db.siteEnvironment.findFirstOrThrow({ where: { siteId } });
+    await db.siteInventory.create({
+      data: {
+        environmentId: env.id,
+        refreshedAt: NOW,
+        wpVersion: "6.9",
+        phpVersion: "8.3",
+        wpCliVersion: "2.12",
+        plugins: [
+          {
+            name: "akismet",
+            title: "Akismet",
+            status: "active",
+            version: "5.3",
+            updateVersion: "5.4",
+          },
+        ],
+        themes: [],
+        warnings: [],
+      },
+    });
+    answer = async (job) => {
+      if (job.type === "site.snapshot")
+        return {
+          hostKeyMismatch: false,
+          ok: false,
+          hostKey: KEY_A,
+          pluginVersion: null,
+          includesDb: false,
+          sha256: null,
+          sizeBytes: null,
+          location: null,
+          detail: "Snapshot could not be saved to Google Drive. Drive refused.",
+          durationMs: 1,
+        };
+      throw new Error(`unexpected ${job.type}`);
+    };
+    const res = await as(admin.token).post(
+      `/sites/${siteId}/environments/production/plugins/update`,
+      { plugin: "akismet" },
+    );
+    expect(jobs.map((j) => j.type)).not.toContain("remote.command");
+    // The update never started: no update job, the snapshot job carries Drive's reason.
+    expect(res.status).toBe(200);
+    expect(res.body.updateJob).toBeNull();
+    expect(res.body.job.status).toBe("FAILED");
+    expect(JSON.stringify(res.body.job)).toContain("Google Drive");
+    expect(await db.backup.count({ where: { status: "FAILED" } })).toBe(1);
   });
 });

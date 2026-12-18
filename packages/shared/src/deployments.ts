@@ -96,7 +96,17 @@ export const DeploymentResponse = z.object({
 });
 export type DeploymentResponse = z.infer<typeof DeploymentResponse>;
 
-/** Bulk / all-sites production rollout needs a second Admin (spec §5). */
-export function deploymentNeedsApproval(productionSiteCount: number): boolean {
-  return productionSiteCount > 1;
+/**
+ * Single-site rollouts a person may start per hour before the next one counts as a bulk rollout.
+ * Without it, 100 one-site deployments would do what one 100-site rollout needs a second Admin
+ * for (A229).
+ */
+export const SINGLE_DEPLOY_BURST = { max: 5, windowMs: 60 * 60_000 } as const;
+
+/**
+ * Bulk / all-sites production rollout needs a second Admin (spec §5). `recentByPerson` is how
+ * many deployments the same person started in the last SINGLE_DEPLOY_BURST.windowMs.
+ */
+export function deploymentNeedsApproval(productionSiteCount: number, recentByPerson = 0): boolean {
+  return productionSiteCount > 1 || recentByPerson >= SINGLE_DEPLOY_BURST.max;
 }

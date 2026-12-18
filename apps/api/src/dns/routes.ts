@@ -12,6 +12,7 @@ import {
   type DnsZoneDetail,
   type DnsZoneView,
   fullRecordName,
+  isClientViewer,
   planRollback,
   PurgeRequest,
   RecordId,
@@ -19,6 +20,7 @@ import {
 } from "@ulixops/shared";
 import { type Response, Router } from "express";
 import { z } from "zod";
+import { logBackgroundError } from "../background";
 import type { Db } from "../db";
 import type { DnsZone } from "../generated/prisma/client";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
@@ -28,7 +30,10 @@ import {
   changeRecord,
   checklistOf,
   type DnsDeps,
+  insightsOverview,
   isDnsSyncing,
+  zoneForSite,
+  zoneInsights,
   purgeZone,
   readDnsStatus,
   recordsOf,
@@ -90,6 +95,22 @@ export function dnsRouter(deps: Deps): Router {
   const canManage = authorize("dns.manage", deps);
   const canPurge = authorize("site.emergency", deps);
 
+  // One global Cloudflare token: DNS is Ulix Digital's (platform org) only for now (A199).
+  // Every other company gets the same 404 as an unknown path, before any permission check.
+  router.use((req, res, next) => {
+    if (!sessionOf(req).org.isPlatform) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    // Client Viewers are platform users scoped to some sites (A178). Zones, records and security
+    // settings cover every client's domains, so they never see this area (A225).
+    if (isClientViewer(sessionOf(req).user.role)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    next();
+  });
+
   const zoneOr404 = async (raw: unknown, res: Response) => {
     const id = CfId.safeParse(raw);
     const zone = id.success ? await db.dnsZone.findUnique({ where: { id: id.data } }) : null;
@@ -107,12 +128,54 @@ export function dnsRouter(deps: Deps): Router {
     });
   });
 
+  // Which zone belongs to a site (matched by its production domain), for the site's Cloudflare tab.
+  router.get("/site/:siteId", canView, async (req, res) => {
+    const id = z
+      .string()
+      .regex(/^[a-z0-9]{1,64}$/)
+      .safeParse(req.params.siteId);
+    const site = id.success
+      ? await db.site.findFirst({
+          where: { id: id.data, orgId: sessionOf(req).org.id },
+          select: { id: true },
+        })
+      : null;
+    if (!site) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.json(await zoneForSite(db, site.id));
+  });
+
+  // All zones at a glance: traffic numbers and open security issues (A219). Read-only.
+  router.get("/insights-summary", canView, async (req, res) => {
+    const body = await callRunner(res, () => insightsOverview(deps, req.query.refresh === "1"));
+    if (body !== null) res.json(body);
+  });
+
+  // Read-only traffic metrics, security settings and firewall events (A218).
+  router.get("/zones/:id/insights", canView, async (req, res) => {
+    const zone = await zoneOr404(req.params.id, res);
+    if (!zone) return;
+    const result = await callRunner(res, () =>
+      zoneInsights(deps, zone.id, req.query.refresh === "1"),
+    );
+    if (result === null) return;
+    if (!result.ok) {
+      res.status(502).json({ error: "dns_failed", detail: result.error });
+      return;
+    }
+    res.json(result.view);
+  });
+
   router.post("/sync", canRefresh, (req, res) => {
     if (isDnsSyncing()) {
       res.status(202).json({ started: false });
       return;
     }
-    void syncDns(deps, { userId: sessionOf(req).user.id, ip: clientIpOf(req) });
+    void syncDns(deps, { userId: sessionOf(req).user.id, ip: clientIpOf(req) }).catch(
+      logBackgroundError("dns sync"),
+    );
     res.status(202).json({ started: true });
   });
 

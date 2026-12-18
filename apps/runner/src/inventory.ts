@@ -15,6 +15,7 @@ import { z } from "zod";
 import { maintenanceFilePresent } from "./maintenance";
 import { redact } from "./redact";
 import type { SshSession } from "./ssh";
+import { wpArgvOpts } from "./wp-cli";
 
 const CliInfo = z.object({ wp_cli_version: z.string(), php_version: z.string() });
 
@@ -44,9 +45,10 @@ export async function readInventory(
   const started = now();
   const warnings: string[] = [];
   const clean = (text: string, max = 500) => redact(text.trim(), [secret], max);
+  const wpOpts = await wpArgvOpts(session, target);
   // WP Engine / heavy sites: cli.info alone can take tens of seconds (A115).
   const run = (command: Command, timeoutMs = 45_000) =>
-    session.exec(toArgv(command, { wpPath: target.wpPath }), timeoutMs);
+    session.exec(toArgv(command, wpOpts), timeoutMs);
 
   // Prove WP-CLI works first; then run the rest in parallel (A112).
   const info = await run({ op: "cli.info" });

@@ -27,3 +27,15 @@ id_*
 # OS / logs
 .DS_Store
 *.log
+
+# Stray key folders and client site archives: never commit or ship
+new pem key/
+*.tar.gz
+*.tgz
+apps/e2e/test-results/
+apps/e2e/playwright-report/
+*.dump
+*.dump.*
+*.p12
+*.pfx
+.cursor/

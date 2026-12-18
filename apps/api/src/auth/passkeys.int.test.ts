@@ -1,7 +1,7 @@
 // Passkeys as a second factor, end to end through the HTTP routes (real Postgres, real crypto).
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData, TEST_DATABASE_URL } from "../../test/db";
+import { asAppRole, PLATFORM_ORG_ID, resetData, TEST_DATABASE_URL } from "../../test/db";
 import { SoftPasskey } from "../../test/webauthn";
 import { createApp } from "../app";
 import { createPrisma } from "../db";
@@ -50,7 +50,7 @@ describe.runIf(TEST_DATABASE_URL)("passkeys (Postgres)", () => {
   /** A set-up Admin with TOTP; returns a session for My account calls. */
   async function admin(email = EMAIL) {
     const user = await db.user.create({
-      data: { email, role: "ADMIN", passwordHash, twoFactorEnabled: true },
+      data: { orgId: PLATFORM_ORG_ID, email, role: "ADMIN", passwordHash, twoFactorEnabled: true },
     });
     const secret = generateTotpSecret();
     await db.user.update({
@@ -214,6 +214,8 @@ describe.runIf(TEST_DATABASE_URL)("passkeys (Postgres)", () => {
 
   it("an Admin 2FA reset removes passkeys too", async () => {
     const boss = await admin("boss@example.test");
+    // Only a Super Admin (or Owner) resets an Admin's sign-in (A229).
+    await db.user.update({ where: { id: boss.user.id }, data: { role: "SUPER_ADMIN" } });
     const who = await admin();
     await register(who);
     const reset = await request(app)

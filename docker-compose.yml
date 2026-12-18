@@ -5,11 +5,24 @@
 #   docker compose --profile testsite up -d --build    # hub + disposable test WordPress site
 name: ulixops
 
-x-hardened: &hardened
-  read_only: true
+# No capabilities, no privilege escalation, bounded logs and process count (A230).
+x-contained: &contained
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   restart: unless-stopped
+  pids_limit: 1024
+  logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+x-hardened: &hardened
+  <<: *contained
+  read_only: true
+
+# Databases and queues: their entrypoints start as root, fix ownership of the data volume and drop
+# to their own user, so those few capabilities stay; everything else is dropped and the root
+# filesystem is read-only (data lives on the volume, scratch space on tmpfs).
+x-stateful: &stateful
+  <<: *hardened
+  cap_add: [CHOWN, SETUID, SETGID, FOWNER, DAC_OVERRIDE]
 
 services:
   web:
@@ -27,6 +40,19 @@ services:
     # The only published hub port. Localhost only; Cloudflare Zero Trust sits in front in production.
     ports: ["127.0.0.1:3000:3000"]
     networks: [edge, app]
+    healthcheck:
+      # The image has no curl or wget: ask the server itself with Node's fetch.
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     depends_on:
       api: { condition: service_healthy }
 
@@ -43,11 +69,18 @@ services:
       DATABASE_URL: postgresql://ulixops_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}@postgres:5432/ulixops
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
       PLUGIN_STORE_DIR: /data/plugins
-      SNAPSHOT_STORE_DIR: /data/snapshots
       VISUAL_STORE_DIR: /data/visual
       SNAPSHOT_RETENTION_DAYS: ${SNAPSHOT_RETENTION_DAYS:-7}
-    # Plugin ZIPs and encrypted snapshots, outside any web root (A63, A68).
-    volumes: [plugin-store:/data/plugins, snapshot-store:/data/snapshots, visual-store:/data/visual]
+      # At most this many of one company's jobs on the runner at once (A205).
+      RUNNER_JOBS_PER_COMPANY: ${RUNNER_JOBS_PER_COMPANY:-2}
+      # Stripe billing for companies (A204): all four or none. The secret key is in the vault.
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_SITE_1: ${STRIPE_PRICE_SITE_1:-}
+      STRIPE_PRICE_SITE_10: ${STRIPE_PRICE_SITE_10:-}
+      STRIPE_PRICE_SITE_25: ${STRIPE_PRICE_SITE_25:-}
+    # Plugin ZIPs and visual-check PNGs, outside any web root (A63). No snapshots or backups live
+    # on the hub: they go to Google Drive only (A211).
+    volumes: [plugin-store:/data/plugins, visual-store:/data/visual]
     tmpfs: [/tmp]
     networks: [app, db, queue]
     healthcheck:
@@ -85,16 +118,14 @@ services:
     build: { context: ., dockerfile: apps/runner/Dockerfile }
     environment:
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
-      RUNNER_CONCURRENCY: ${RUNNER_CONCURRENCY:-2}
+      # Room for two companies' jobs plus Ulix's own (A205).
+      RUNNER_CONCURRENCY: ${RUNNER_CONCURRENCY:-4}
       # Written by vault-setup (docs/DEPLOY.md). Empty until then, so compose still starts the
       # vault for that setup; the runner itself refuses to start without them.
       INFISICAL_URL: http://infisical:8080
       INFISICAL_CLIENT_ID: ${INFISICAL_CLIENT_ID:-}
       INFISICAL_CLIENT_SECRET: ${INFISICAL_CLIENT_SECRET:-}
       INFISICAL_PROJECT_ID: ${INFISICAL_PROJECT_ID:-}
-      SNAPSHOT_STORE_DIR: /data/snapshots
-      # Only the runner encrypts/decrypts snapshot blobs (agent decision A69).
-      SNAPSHOT_ENCRYPTION_KEY: ${SNAPSHOT_ENCRYPTION_KEY:?set SNAPSHOT_ENCRYPTION_KEY in .env}
       # Registry ZIPs, read-only (A63 / A81). The API writes; the runner only reads.
       PLUGIN_STORE_DIR: /data/plugins
       # Site copies handed to the scanner sidecar (A138).
@@ -104,7 +135,6 @@ services:
       VISUAL_STORE_DIR: /data/visual
     volumes:
       [
-        snapshot-store:/data/snapshots,
         plugin-store:/data/plugins:ro,
         scan-work:/scan-work,
         visual-work:/visual-work,
@@ -144,9 +174,9 @@ services:
     networks: [egress]
 
   postgres:
+    <<: *stateful
     image: postgres:17-alpine
-    security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
+    tmpfs: [/tmp, /var/run/postgresql]
     environment:
       POSTGRES_USER: ulixops
       POSTGRES_DB: ulixops
@@ -160,9 +190,8 @@ services:
       retries: 10
 
   redis:
+    <<: *stateful
     image: redis:8-alpine
-    security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     # Must start with redis-server so the image drops root and runs as the redis user.
@@ -187,9 +216,8 @@ services:
   # Holds the SSH keys for every managed site. Only the runner talks to it. Admins open its UI
   # on 127.0.0.1:8081 (locally, or through an SSH tunnel to the VPS); it is never public.
   infisical:
+    <<: *contained
     image: infisical/infisical:v0.166.8
-    restart: unless-stopped
-    security_opt: ["no-new-privileges:true"]
     environment:
       NODE_ENV: production
       ENCRYPTION_KEY: ${INFISICAL_ENCRYPTION_KEY:?set INFISICAL_ENCRYPTION_KEY in .env}
@@ -212,9 +240,9 @@ services:
       infisical-redis: { condition: service_healthy }
 
   infisical-db:
+    <<: *stateful
     image: postgres:17-alpine
-    restart: unless-stopped
-    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp, /var/run/postgresql]
     environment:
       POSTGRES_USER: infisical
       POSTGRES_DB: infisical
@@ -228,9 +256,8 @@ services:
       retries: 10
 
   infisical-redis:
+    <<: *stateful
     image: redis:8-alpine
-    restart: unless-stopped
-    security_opt: ["no-new-privileges:true"]
     environment:
       REDIS_PASSWORD: ${INFISICAL_REDIS_PASSWORD:?set INFISICAL_REDIS_PASSWORD in .env}
     command:
@@ -340,7 +367,6 @@ networks:
 volumes:
   pgdata: {}
   plugin-store: {}
-  snapshot-store: {}
   scan-work: {}
   scanner-cache: {}
   visual-work: {}

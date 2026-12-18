@@ -19,12 +19,14 @@ import {
   SetBackupAuto,
   StartRestoreRequest,
 } from "@ulixops/shared";
-import { Router } from "express";
+import { type Request, type Response, Router } from "express";
 import { z } from "zod";
 import { audit } from "../audit";
 import { sealTo } from "../credentials/api-keys";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
+import { PLATFORM_ORG_ID, platformOrgId } from "../orgs/platform";
 import { RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
+import { type AccessUser, activeSiteWhereForUser, siteWhereForUser } from "../sites/access";
 import {
   cancelRestore,
   expireStaleRestores,
@@ -54,12 +56,15 @@ export function siteBackupRouter(deps: BackupDeps): Router {
   const { db, now } = deps;
   const router = Router();
 
-  async function loadEnv(params: { id?: unknown; kind?: unknown }) {
+  /** The site's environment of this kind, if the site is in the caller's scope. */
+  async function loadEnv(user: AccessUser, params: { id?: unknown; kind?: unknown }) {
+    // Full backups go to Ulix Digital's Google Drive: Ulix-only for now (A199).
+    if (user.orgId !== PLATFORM_ORG_ID) return null;
     const id = RecordId.safeParse(params.id);
     const kind = EnvKind.safeParse(String(params.kind ?? "").toUpperCase());
     return id.success && kind.success
       ? db.siteEnvironment.findFirst({
-          where: { siteId: id.data, kind: kind.data },
+          where: { siteId: id.data, kind: kind.data, site: siteWhereForUser(user) },
           include: { site: { select: { id: true, name: true, archived: true } } },
         })
       : null;
@@ -69,7 +74,7 @@ export function siteBackupRouter(deps: BackupDeps): Router {
     "/:id/environments/:kind/full-backup",
     authorize("sites.refresh", deps),
     async (req, res) => {
-      const env = await loadEnv(req.params);
+      const env = await loadEnv(sessionOf(req).user, req.params);
       if (!env) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -95,7 +100,7 @@ export function siteBackupRouter(deps: BackupDeps): Router {
     authorize("settings.manage", deps),
     async (req, res) => {
       const body = SetBackupAuto.safeParse(req.body);
-      const env = body.success ? await loadEnv(req.params) : null;
+      const env = body.success ? await loadEnv(sessionOf(req).user, req.params) : null;
       if (!body.success || !env) {
         res
           .status(body.success ? 404 : 400)
@@ -142,6 +147,26 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
   const canRun = authorize("sites.refresh", deps);
   const canManage = authorize("settings.manage", deps);
 
+  // Full backups and restores use Ulix Digital's Google Drive: companies get not-found until
+  // they can connect their own storage (A199, ROADMAP 5.2).
+  router.use((req, res, next) => {
+    if (!sessionOf(req).org.isPlatform) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    next();
+  });
+
+  /**
+   * The backup schedule and the Drive connection are hub-wide and belong to the platform company
+   * (Ulix Digital, A199): other companies get the not-found answer. Sends it and returns false.
+   */
+  async function platformOnly(req: Request, res: Response): Promise<boolean> {
+    if (sessionOf(req).user.orgId === (await platformOrgId(db))) return true;
+    res.status(404).json({ error: "not_found" });
+    return false;
+  }
+
   async function driveStatus() {
     try {
       return DriveStatusResult.parse(await deps.runner.run({ type: "drive.status" }, 20_000));
@@ -157,20 +182,25 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
     }
   }
 
-  router.get("/overview", canView, async (_req, res) => {
+  router.get("/overview", canView, async (req, res) => {
     const at = now();
     await expireStaleBackups(db, at);
+    const siteScope = activeSiteWhereForUser(sessionOf(req).user);
     const [schedule, record, drive, active, envs] = await Promise.all([
       readBackupSchedule(db),
       readDriveRecord(db),
       driveStatus(),
       db.fullBackup.findMany({
-        where: { status: { in: ["RUNNING", "QUEUED"] }, purpose: "WEEKLY" },
+        where: {
+          status: { in: ["RUNNING", "QUEUED"] },
+          purpose: "WEEKLY",
+          environment: { site: siteScope },
+        },
         orderBy: { queuedAt: "asc" },
         include: backupInclude,
       }),
       db.siteEnvironment.findMany({
-        where: { site: { archived: false } },
+        where: { site: siteScope },
         include: { site: { select: { id: true, name: true } } },
         orderBy: [{ site: { name: "asc" } }, { kind: "asc" }],
       }),
@@ -277,7 +307,12 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
         status: query.data.status ?? { in: FINISHED },
         // Safety copies are listed with their restore (A152).
         purpose: "WEEKLY",
-        ...(query.data.siteId ? { environment: { siteId: query.data.siteId } } : {}),
+        environment: {
+          site: {
+            ...siteWhereForUser(sessionOf(req).user),
+            ...(query.data.siteId ? { id: query.data.siteId } : {}),
+          },
+        },
       },
       orderBy: { queuedAt: "desc" },
       take: query.data.limit,
@@ -293,6 +328,7 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
       res.status(400).json({ error: "bad_request" });
       return;
     }
+    if (!(await platformOnly(req, res))) return;
     const { user } = sessionOf(req);
     const saved = await writeBackupSchedule(db, body.data, user.id);
     await audit(
@@ -311,6 +347,7 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
 
   /** "Sign in with Google" (A146): the runner builds Google's consent URL; the browser goes there. */
   router.post("/drive/authorize", canManage, async (req, res) => {
+    if (!(await platformOnly(req, res))) return;
     try {
       const start = DriveAuthStart.parse(
         await deps.runner.run({ type: "drive.auth.start", redirectUri }, 30_000),
@@ -346,6 +383,7 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
       res.status(400).json({ error: "bad_request" });
       return;
     }
+    if (!(await platformOnly(req, res))) return;
     const { user } = sessionOf(req);
     let result: DriveAuthFinish;
     try {
@@ -387,29 +425,32 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
 
   const canRestore = authorize("backups.restore", deps);
 
-  router.get("/restores", canView, async (_req, res) => {
+  router.get("/restores", canView, async (req, res) => {
     const at = now();
     await expireStaleRestores(db, at);
     await reconcileRestores(db, at);
+    const { user } = sessionOf(req);
+    const siteScope = activeSiteWhereForUser(user);
     const [record, ready, rows] = await Promise.all([
       readDriveRecord(db),
       db.fullBackup.findMany({
         where: {
           status: "READY",
           driveFileId: { not: null },
-          environment: { site: { archived: false } },
+          environment: { site: siteScope },
         },
         include: backupInclude,
         orderBy: { queuedAt: "desc" },
       }),
       db.fullRestore.findMany({
+        where: { environment: { site: siteWhereForUser(user) } },
         orderBy: { createdAt: "desc" },
         take: 50,
         include: restoreInclude,
       }),
     ]);
     const envs = await db.siteEnvironment.findMany({
-      where: { site: { archived: false } },
+      where: { site: siteScope },
       include: { site: { select: { id: true, name: true } } },
       orderBy: [{ site: { name: "asc" } }, { kind: "asc" }],
     });
@@ -470,7 +511,7 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const done = await cancelRestore(deps, id.data, {
+    const done = await cancelRestore(deps, id.data, siteWhereForUser(sessionOf(req).user), {
       userId: sessionOf(req).user.id,
       ip: clientIpOf(req),
     });
@@ -487,7 +528,7 @@ export function fullBackupsRouter(deps: BackupDeps & { publicUrl: string }): Rou
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const done = await cancelFullBackup(deps, id.data, {
+    const done = await cancelFullBackup(deps, id.data, siteWhereForUser(sessionOf(req).user), {
       userId: sessionOf(req).user.id,
       ip: clientIpOf(req),
     });

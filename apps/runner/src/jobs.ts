@@ -1,4 +1,15 @@
 // Runner job handlers. Every job is validated again here: the API is not trusted.
+import { dnsResolver, guardJobTargets, type Resolver } from "./target-guard";
+import {
+  assignJiraTask,
+  commentJiraTask,
+  createJiraTask,
+  type IntegrationDeps,
+  jiraInfo,
+  sendMail,
+  readJiraComments,
+  syncJiraTasks,
+} from "./integrations";
 import {
   Command,
   type CredentialInfo,
@@ -7,6 +18,7 @@ import {
   type PluginDeployResult,
   type RemoteCommandResult,
   RunnerJob,
+  type SiteFilesOp,
   type SiteInventoryResult,
   type SiteTestResult,
   type SnapshotJobResult,
@@ -22,10 +34,9 @@ import { clearMaintenanceFile, maintenanceFilePresent } from "./maintenance";
 import { deployPlugin } from "./plugin-deploy";
 import type { PluginStoreReader } from "./plugin-store";
 import { redact } from "./redact";
-import type { SnapshotStore } from "./snapshot-store";
 import { captureSnapshot, restoreSnapshot } from "./snapshots";
 import { HostKeyMismatchError, type SshConnector, type SshSession } from "./ssh";
-import { type Vault, VaultError } from "./vault";
+import { ScopedVault, type Vault, VaultError } from "./vault";
 import { readVulnFeed } from "./vuln-feed";
 import { setApiKey, setFilesSftpPassword } from "./api-keys";
 import { driveAuthFinish, driveAuthStart, driveDelete, driveStatus } from "./drive-jobs";
@@ -34,23 +45,28 @@ import { runFullRestore } from "./full-restore";
 import { readErrorLog } from "./errorlog";
 import { switchDebugLog } from "./debuglog";
 import { runSiteFiles } from "./files";
-import type { FilesSessionPool } from "./files-pool";
-import { applyChanges, listRecords, listZones, purgeCache } from "./cloudflare";
+import { FilesOpTimeoutError, type FilesSessionPool } from "./files-pool";
+import { connectFtp } from "./ftp";
+import { applyChanges, getInsights, listRecords, listZones, purgeCache } from "./cloudflare";
+import { changePlan, createCheckout, createPortal } from "./stripe";
 import { type ExpiryDeps, runExpiryChecks } from "./expiry";
 import { runUptimeProbes, type UptimeDeps } from "./uptime";
 import { runIntegrityCheck } from "./integrity";
 import { requestCancel, runMalwareScan } from "./malware-scan";
 import type { SealKeys } from "./sealed";
 import { runVisualCapture } from "./visual";
+import { wpArgvOpts } from "./wp-cli";
 
 export interface RunnerDeps {
   vault: Vault;
+  /** Set by handleJob: Ulix's own vault, beside the company-scoped `vault` (A226). */
+  platformVault?: Vault;
   ssh: SshConnector;
   /** Reuses SSH sockets for site.files so folder clicks are not a full reconnect (A183). */
   filesPool?: FilesSessionPool;
   now?: () => number;
-  /** Required for site.snapshot / site.snapshot.restore (Build Order step 8). */
-  snapshots?: { store: SnapshotStore; encryptionKey: string };
+  /** fetch/sleep overrides for the Google Drive calls of site.snapshot[.restore] (tests), A211. */
+  snapshotDrive?: { fetchImpl?: typeof fetch; sleep?: (ms: number) => Promise<void> };
   /** Required for site.plugin.deploy (Build Order step 10). */
   plugins?: PluginStoreReader;
   /** In-memory key pair for secrets.publicKey / secrets.set (A133). */
@@ -60,6 +76,8 @@ export interface RunnerDeps {
   /** Shared visual-work + visual-store for the Playwright sidecar (A163). */
   visualWorkDir?: string;
   visualStoreDir?: string;
+  /** DNS lookup override for the company address check (tests), A226. */
+  resolveHost?: Resolver;
   /** Reports job progress to the API (BullMQ updateProgress), A143. */
   progress?: (data: unknown) => Promise<void>;
   /** TLS probe / fetch overrides for monitor.expiry (tests), A148. */
@@ -70,17 +88,35 @@ export interface RunnerDeps {
   webFetch?: typeof fetch;
   /** fetch override for the Cloudflare API (tests), A156. */
   cloudflareFetch?: typeof fetch;
+  /** fetch override for the Stripe API (tests), A204. */
+  stripeFetch?: typeof fetch;
+  /** fetch override for the Jira API (tests), A231. */
+  jiraFetch?: typeof fetch;
+  /** Mail transport override (tests), A217. */
+  mailTransport?: IntegrationDeps["mailTransport"];
 }
 
 const CliInfo = z.object({ wp_cli_version: z.string(), php_version: z.string() });
 
-export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknown> {
+export async function handleJob(data: unknown, rawDeps: RunnerDeps): Promise<unknown> {
   const job = RunnerJob.parse(data);
+  // A company's site must not be a way into the hub's own network (A226).
+  await guardJobTargets(job, rawDeps.resolveHost ?? dnsResolver);
+  // Every job sees only its own company's vault secrets (A199).
+  const deps: RunnerDeps = {
+    ...rawDeps,
+    vault: new ScopedVault(rawDeps.vault, vaultScopeOf(job)),
+    platformVault: rawDeps.vault,
+  };
   switch (job.type) {
     case "credentials.list":
       return { credentials: await deps.vault.list() } satisfies { credentials: CredentialInfo[] };
     case "credentials.create":
       return createCredential(job.name, deps);
+    case "credentials.publicKey":
+      return publicKeyOf(job.name, deps);
+    case "credentials.delete":
+      return deleteCredential(job.name, deps);
     case "site.test":
       return testSite(job.target, deps, job.wpPathCandidates);
     case "site.inventory":
@@ -95,6 +131,20 @@ export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknow
       return health(job, deps);
     case "site.plugin.deploy":
       return pluginDeploy(job, deps);
+    case "jira.create":
+      return createJiraTask(job, { vault: deps.vault, fetchImpl: deps.jiraFetch });
+    case "jira.assign":
+      return assignJiraTask(job, { vault: deps.vault, fetchImpl: deps.jiraFetch });
+    case "jira.sync":
+      return syncJiraTasks(job, { vault: deps.vault, fetchImpl: deps.jiraFetch });
+    case "jira.comment":
+      return commentJiraTask(job, { vault: deps.vault, fetchImpl: deps.jiraFetch });
+    case "jira.comments":
+      return readJiraComments(job, { vault: deps.vault, fetchImpl: deps.jiraFetch });
+    case "jira.info":
+      return jiraInfo({ vault: deps.vault });
+    case "mail.send":
+      return sendMail(job, { vault: deps.vault, mailTransport: deps.mailTransport });
     case "vuln.feed":
       return readVulnFeed(job.wanted, { vault: deps.vault, now: deps.now });
     case "site.malware.scan": {
@@ -134,13 +184,30 @@ export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknow
         ),
       );
     case "site.errorlog":
-      return unlessHostKeyChanged(() =>
-        withSession(job.target, deps, async (session, secret) => ({
+      return unlessHostKeyChanged(async () => {
+        // Reuse the Files SFTP pool when this job targets that connection (SWCP, A187).
+        const useFilesPool =
+          Boolean(deps.filesPool) &&
+          (job.target.nativeSftpOnly === true ||
+            job.target.authMode === "password" ||
+            job.target.authMode === "anonymous");
+        if (useFilesPool && deps.filesPool) {
+          const secret =
+            job.target.authMode === "anonymous"
+              ? ""
+              : await deps.vault.read(job.target.credentialRef);
+          return deps.filesPool.withSession(job.target, async (session) => ({
+            hostKeyMismatch: false as const,
+            hostKey: session.hostKey,
+            ...(await readErrorLog(session, job.target, secret, deps.now, { trim: job.trim })),
+          }));
+        }
+        return withSession(job.target, deps, async (session, secret) => ({
           hostKeyMismatch: false as const,
           hostKey: session.hostKey,
           ...(await readErrorLog(session, job.target, secret, deps.now, { trim: job.trim })),
-        })),
-      );
+        }));
+      });
     case "site.debuglog":
       return unlessHostKeyChanged(() =>
         withSession(job.target, deps, (session, secret) =>
@@ -151,13 +218,37 @@ export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknow
         ),
       );
     case "drive.delete":
-      return driveDelete(job.fileIds, { vault: deps.vault, now: deps.now });
+      return driveDelete(job.fileIds, {
+        vault: deps.vault,
+        platformVault: rawDeps.vault,
+        fetchImpl: deps.snapshotDrive?.fetchImpl,
+        now: deps.now,
+      });
     case "drive.status":
-      return driveStatus({ vault: deps.vault, now: deps.now });
+      return driveStatus({
+        vault: deps.vault,
+        platformVault: rawDeps.vault,
+        fetchImpl: deps.snapshotDrive?.fetchImpl,
+        now: deps.now,
+      });
     case "drive.auth.start":
-      return driveAuthStart(job.redirectUri, { vault: deps.vault, now: deps.now });
+      return driveAuthStart(
+        job.redirectUri,
+        { vault: deps.vault, platformVault: rawDeps.vault, now: deps.now },
+        job.vaultScope ?? "platform",
+      );
     case "drive.auth.finish":
-      return driveAuthFinish(job, { vault: deps.vault, seal: deps.seal, now: deps.now });
+      return driveAuthFinish(
+        job,
+        {
+          vault: deps.vault,
+          platformVault: rawDeps.vault,
+          seal: deps.seal,
+          fetchImpl: deps.snapshotDrive?.fetchImpl,
+          now: deps.now,
+        },
+        job.vaultScope ?? "platform",
+      );
     case "site.integrity":
       return unlessHostKeyChanged(() =>
         withSession(job.target, deps, (session, secret) =>
@@ -174,21 +265,31 @@ export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknow
             : withSession(job.target, deps, (session) =>
                 runSiteFiles(session, job.target, job.op, deps.now),
               );
+        const softFail = (detail: string) => ({
+          hostKeyMismatch: false as const,
+          hostKey: job.target.hostKey ?? "",
+          kind: "mutate" as const,
+          ok: false as const,
+          detail,
+          durationMs: 0,
+        });
         try {
           return await runOnce();
-        } catch {
+        } catch (first) {
+          // A changed host key is a security event: report it (the API raises the alert), never
+          // soften it into a text error or reconnect to the changed host (A225).
+          if (first instanceof HostKeyMismatchError) throw first;
+          // A hung server already used the whole budget: retrying would hold the slot again (A196).
+          if (first instanceof FilesOpTimeoutError)
+            return softFail(filesTimeoutDetail(first, job.op));
           // Pooled socket may have gone stale; one reconnect, then soft-fail (A181/A183).
           try {
             return await runOnce();
           } catch (error) {
-            return {
-              hostKeyMismatch: false as const,
-              hostKey: job.target.hostKey ?? "",
-              kind: "mutate" as const,
-              ok: false as const,
-              detail: cleanFilesConnectError(error, job.target),
-              durationMs: 0,
-            };
+            if (error instanceof HostKeyMismatchError) throw error;
+            if (error instanceof FilesOpTimeoutError)
+              return softFail(filesTimeoutDetail(error, job.op));
+            return softFail(cleanFilesConnectError(error, job.target));
           }
         }
       });
@@ -204,8 +305,11 @@ export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknow
       return runVisualCapture(
         {
           checkId: job.checkId,
+          environmentId: job.environmentId,
           mode: job.mode,
           pages: job.pages,
+          discovery: job.discovery,
+          ignore: job.ignore,
           sshHost: job.sshHost,
           viewportWidth: job.viewportWidth,
           viewportHeight: job.viewportHeight,
@@ -215,10 +319,33 @@ export async function handleJob(data: unknown, deps: RunnerDeps): Promise<unknow
         { workDir: deps.visualWorkDir, storeDir: deps.visualStoreDir, now: deps.now },
       );
     }
+    case "billing.checkout": {
+      const { type: _type, ...input } = job;
+      return createCheckout(input, { vault: deps.vault, fetchImpl: deps.stripeFetch });
+    }
+    case "billing.portal":
+      return createPortal(
+        { customerId: job.customerId, returnUrl: job.returnUrl },
+        { vault: deps.vault, fetchImpl: deps.stripeFetch },
+      );
+    case "billing.changePlan":
+      return changePlan(
+        { subscriptionId: job.subscriptionId, priceId: job.priceId },
+        { vault: deps.vault, fetchImpl: deps.stripeFetch },
+      );
     case "dns.zones":
       return listZones({ vault: deps.vault, fetchImpl: deps.cloudflareFetch });
     case "dns.records":
       return listRecords(job.zoneId, { vault: deps.vault, fetchImpl: deps.cloudflareFetch });
+    case "cf.insights":
+      return getInsights(job.zoneId, {
+        vault: deps.vault,
+        fetchImpl: deps.cloudflareFetch,
+        now: (() => {
+          const clock = deps.now;
+          return clock ? () => new Date(clock()) : undefined;
+        })(),
+      });
     case "dns.apply":
       return applyChanges(job.zoneId, job.changes, {
         vault: deps.vault,
@@ -304,12 +431,17 @@ async function runSnapshot(
         plugin: string;
         includesDb: boolean;
         asset?: "plugin" | "theme";
-        location?: string;
+        location: string;
       },
   deps: RunnerDeps,
 ): Promise<SnapshotJobResult> {
-  if (!deps.snapshots) throw new Error("Snapshot store is not configured on the runner");
-  const snap = deps.snapshots;
+  const driveDeps = {
+    vault: deps.vault,
+    platformVault: deps.platformVault,
+    fetchImpl: deps.snapshotDrive?.fetchImpl,
+    sleep: deps.snapshotDrive?.sleep,
+    now: deps.now,
+  };
   return unlessHostKeyChanged(() =>
     withSession(job.target, deps, async (session, secret) => {
       if (mode === "capture" && job.type === "site.snapshot") {
@@ -323,7 +455,7 @@ async function runSnapshot(
             asset: job.asset ?? "plugin",
           },
           secret,
-          { store: snap.store, encryptionKey: snap.encryptionKey, now: deps.now },
+          driveDeps,
         );
       }
       if (mode === "restore" && job.type === "site.snapshot.restore") {
@@ -338,7 +470,7 @@ async function runSnapshot(
             location: job.location,
           },
           secret,
-          { store: snap.store, encryptionKey: snap.encryptionKey, now: deps.now },
+          driveDeps,
         );
       }
       throw new Error("unreachable");
@@ -353,43 +485,107 @@ async function createCredential(name: string, deps: RunnerDeps) {
   return { name, publicKey: keys.public.trim() };
 }
 
+/** Public half only: derive from the vault private key; never return or log the private half. */
+async function publicKeyOf(name: string, deps: RunnerDeps) {
+  let privateKey: string;
+  try {
+    privateKey = await deps.vault.read(name);
+  } catch (error) {
+    if (error instanceof VaultError && error.kind === "not_found") {
+      throw new Error(`Credential "${name}" is missing from the vault.`, { cause: error });
+    }
+    throw error;
+  }
+  const parsed = ssh2.utils.parseKey(privateKey);
+  if (parsed instanceof Error || !parsed.isPrivateKey()) {
+    throw new Error(`"${name}" is not an SSH private key.`);
+  }
+  const blob = parsed.getPublicSSH();
+  const typeLen = blob.readUInt32BE(0);
+  const type = blob.subarray(4, 4 + typeLen).toString("utf8");
+  const comment = parsed.comment?.trim();
+  const publicKey = `${type} ${blob.toString("base64")}${comment ? ` ${comment}` : ""}`;
+  return { name, publicKey };
+}
+
+async function deleteCredential(name: string, deps: RunnerDeps) {
+  try {
+    await deps.vault.delete(name);
+  } catch (error) {
+    if (error instanceof VaultError && error.kind === "not_found") {
+      throw new Error(`Credential "${name}" is missing from the vault.`, { cause: error });
+    }
+    throw error;
+  }
+  return { ok: true as const };
+}
+
 async function withSession<T>(
   target: SshTarget,
   deps: RunnerDeps,
   use: (session: SshSession, secret: string) => Promise<T>,
 ): Promise<T> {
-  const privateKey = await deps.vault.read(target.credentialRef);
-  const session = await deps.ssh.connect(target, privateKey);
+  const protocol = target.protocol ?? "sftp";
+  const secret = target.authMode === "anonymous" ? "" : await deps.vault.read(target.credentialRef);
+  const session =
+    protocol === "ftp" || protocol === "ftps"
+      ? await connectFtp(target, secret)
+      : await deps.ssh.connect(target, secret);
   try {
-    return await use(session, privateKey);
+    return await use(session, secret);
   } finally {
     session.close();
   }
 }
 
+/** Files tab message when the pooled op hit its deadline (A196). */
+export function filesTimeoutDetail(error: FilesOpTimeoutError, op: SiteFilesOp): string {
+  const base = `${error.message}. The connection was closed so other jobs can run.`;
+  if (op.kind === "delete" && op.recursive)
+    return `${base} Part of the folder may already be deleted; run the delete again to finish it.`;
+  if (op.kind === "write" || op.kind === "rename" || op.kind === "mkdir")
+    return `${base} The change may or may not have been applied; refresh the folder to check.`;
+  return `${base} Try again.`;
+}
+
 /** Redacted connect/auth errors for the Files tab (never leak key material). */
 function cleanFilesConnectError(error: unknown, target: SshTarget): string {
   if (error instanceof VaultError)
-    return redact(`SSH key "${target.credentialRef}" is missing from the vault.`).slice(0, 500);
+    return redact(`Credential "${target.credentialRef}" is missing from the vault.`).slice(0, 500);
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
   if (lower.includes("authentication") || lower.includes("all configured authentication")) {
     if (target.authMode === "password") {
       return redact(
-        `Authentication failed for ${target.user}@${target.host}:${target.port} with the saved SFTP password. Check user and password (same as FileZilla), then re-save under Faster SFTP connection.`,
+        `Authentication failed for ${target.user}@${target.host}:${target.port} with the saved password. Check user and password (same as FileZilla), then re-save the Files connection.`,
+      ).slice(0, 500);
+    }
+    if (target.authMode === "anonymous") {
+      return redact(
+        `Anonymous login failed for ${target.host}:${target.port}. Check host/port or switch to Normal logon.`,
       ).slice(0, 500);
     }
     return redact(
-      `Authentication failed for ${target.user}@${target.host}:${target.port} with vault key "${target.credentialRef}". For WP Engine FileZilla users, switch Faster SFTP to Password auth and enter that password.`,
+      `Authentication failed for ${target.user}@${target.host}:${target.port} with vault key "${target.credentialRef}". For WP Engine FileZilla users, use Normal logon with the SFTP password.`,
     ).slice(0, 500);
   }
   if (lower.includes("timed out") || lower.includes("timeout")) {
     return redact(
-      `Timed out connecting to ${target.host}:${target.port}. Check host and port (FileZilla SFTP is often *.sftp.wpengine.com:2222).`,
+      `Timed out connecting to ${target.host}:${target.port}. Check host and port (WP Engine SFTP is often *.sftp.wpengine.com:2222; FTP/FTPS usually 21).`,
     ).slice(0, 500);
   }
   if (lower.includes("enotfound") || lower.includes("getaddrinfo") || lower.includes("dns")) {
     return redact(`Could not resolve host ${target.host}.`).slice(0, 500);
+  }
+  if (
+    lower.includes("econnreset") ||
+    lower.includes("epipe") ||
+    lower.includes("connection reset") ||
+    lower.includes("unexpected end")
+  ) {
+    return redact(
+      `The server closed the connection to ${target.host}:${target.port}. Check Default remote path (for WP Engine usually /sites/<install>), then Save and try again.`,
+    ).slice(0, 500);
   }
   return redact(raw).slice(0, 500);
 }
@@ -452,8 +648,9 @@ async function runCommand(
   return unlessHostKeyChanged(() =>
     withSession(target, deps, async (session, secret) => {
       const started = now();
+      const wpOpts = await wpArgvOpts(session, target);
       let result: ExecResult = await session.exec(
-        toArgv(parsed, { wpPath: target.wpPath }),
+        toArgv(parsed, wpOpts),
         commandTimeoutMs(parsed.op),
       );
 
@@ -548,7 +745,10 @@ async function testSite(
     result.steps.push({
       name: "vault",
       ok: true,
-      detail: `SSH key "${target.credentialRef}" found`,
+      detail:
+        target.authMode === "password"
+          ? "Files password found"
+          : `SSH key "${target.credentialRef}" found`,
     });
   } catch (error) {
     const detail = error instanceof VaultError ? error.message : "The vault could not be reached";
@@ -581,6 +781,24 @@ async function testSite(
 
   try {
     result.hostKey = session.hostKey;
+    if (target.sitePlatform === "custom") {
+      const phpBin = target.wpCliPhp ?? "php";
+      let phpVersion: string | null = null;
+      try {
+        const php = await session.exec([phpBin, "-v"], 15_000);
+        phpVersion = /PHP (\d+\.\d+\.\d+)/.exec(php.stdout)?.[1] ?? null;
+      } catch {
+        phpVersion = null;
+      }
+      result.phpVersion = phpVersion;
+      result.steps.push({
+        name: "ssh",
+        ok: true,
+        detail: `Connected as ${target.user}@${target.host}:${target.port}. Custom site${phpVersion ? ` · PHP ${phpVersion}` : ""}.`,
+      });
+      result.ok = true;
+      return finish();
+    }
     result.steps.push({
       name: "ssh",
       ok: true,
@@ -589,8 +807,26 @@ async function testSite(
 
     let lastWpCliDetail = "";
     let lastWpDetail = "";
+    let wpBin: string | undefined;
+    if (target.wpCliPhp) {
+      try {
+        wpBin = (await wpArgvOpts(session, target)).wpBin;
+      } catch (error) {
+        result.steps.push({
+          name: "wp-cli",
+          ok: false,
+          detail: redact(
+            error instanceof Error ? error.message : "Could not find wp on PATH",
+            [privateKey],
+            500,
+          ),
+        });
+        return finish();
+      }
+    }
     for (const wpPath of paths) {
-      const info = await session.exec(toArgv({ op: "cli.info" }, { wpPath }), 30_000);
+      const wpOpts = { wpPath, wpCliPhp: target.wpCliPhp, wpBin };
+      const info = await session.exec(toArgv({ op: "cli.info" }, wpOpts), 30_000);
       const parsed = info.exitCode === 0 ? CliInfo.safeParse(safeJson(info.stdout)) : null;
       if (!parsed?.success) {
         lastWpCliDetail = redact(
@@ -600,7 +836,7 @@ async function testSite(
         );
         continue;
       }
-      const core = await session.exec(toArgv({ op: "core.version" }, { wpPath }), 30_000);
+      const core = await session.exec(toArgv({ op: "core.version" }, wpOpts), 30_000);
       const version = core.stdout.trim();
       if (core.exitCode !== 0 || !/^\d+\.\d+(\.\d+)?/.test(version)) {
         lastWpDetail = redact(
@@ -648,4 +884,11 @@ function safeJson(text: string): unknown {
   } catch {
     return null;
   }
+}
+
+/** The company vault scope a job runs under (A199); undefined for hub integration jobs. */
+export function vaultScopeOf(job: RunnerJob): string | undefined {
+  if ("target" in job) return job.target.vaultScope;
+  if ("vaultScope" in job) return job.vaultScope;
+  return undefined;
 }

@@ -1,10 +1,24 @@
 // Capture and restore quick pre-update snapshots (spec §6.5). SFTP for the plugin/theme folder;
-// WP-CLI for optional DB export/import. Encrypted blobs land in SNAPSHOT_STORE_DIR.
-import { type SnapshotJobResult, type SshTarget, toArgv } from "@ulixops/shared";
+// WP-CLI for optional DB export/import. The encrypted snapshot goes to Google Drive only and
+// nothing is kept on the hub's disk (A211).
+import {
+  driveFileIdOfLocation,
+  type SnapshotJobResult,
+  type SshTarget,
+  toArgv,
+} from "@ulixops/shared";
 import { z } from "zod";
 import { redact } from "./redact";
-import type { SnapshotStore } from "./snapshot-store";
+import {
+  downloadSnapshot,
+  driveFailureDetail,
+  openSnapshotDrive,
+  type SnapshotDriveDeps,
+  type SnapshotDriveHandle,
+  uploadSnapshot,
+} from "./snapshot-drive";
 import type { SftpFile, SftpSession, SshSession } from "./ssh";
+import { wpArgvOpts } from "./wp-cli";
 import { unzipStore, zipStore } from "./zip";
 
 const Manifest = z.object({
@@ -16,9 +30,7 @@ const Manifest = z.object({
   asset: z.enum(["plugin", "theme"]).default("plugin"),
 });
 
-export interface SnapshotDeps {
-  store: SnapshotStore;
-  encryptionKey: string;
+export interface SnapshotDeps extends SnapshotDriveDeps {
   now?: () => number;
 }
 
@@ -66,6 +78,17 @@ export async function captureSnapshot(
   const asset = opts.asset ?? "plugin";
   const now = deps.now ?? Date.now;
   const started = now();
+  // No restore point, no update: make sure Drive works before touching the site (A211).
+  let handle: SnapshotDriveHandle;
+  try {
+    handle = await openSnapshotDrive(deps);
+  } catch (error) {
+    const detail = driveFailureDetail(error);
+    if (detail) return fail(session, started, now, detail, false);
+    throw error;
+  }
+  const secrets = [secret, ...handle.secrets];
+  const wpOpts = await wpArgvOpts(session, target);
   const sftp = await session.sftp();
   try {
     const { dirPath, filePath, zipPrefix } = assetPaths(target.wpPath, opts.plugin, asset);
@@ -100,7 +123,7 @@ export async function captureSnapshot(
     if (opts.includeDb) {
       const sqlPath = `/tmp/ulixops-${opts.backupId}.sql`;
       const exported = await session.exec(
-        toArgv({ op: "db.export", file: sqlPath }, { wpPath: target.wpPath }),
+        toArgv({ op: "db.export", file: sqlPath }, wpOpts),
         120_000,
       );
       if (exported.exitCode !== 0) {
@@ -137,10 +160,20 @@ export async function captureSnapshot(
     );
 
     const plain = zipStore(files);
-    const saved = await deps.store.writeEncrypted(opts.backupId, plain, deps.encryptionKey, {
-      allowReuse: !includesDb,
-    });
-    const reuseNote = saved.reused ? "; reused existing blob" : "";
+    let saved: Awaited<ReturnType<typeof uploadSnapshot>>;
+    try {
+      saved = await uploadSnapshot(handle, `snapshot-${opts.backupId}.zip.ulxb`, plain);
+    } catch (error) {
+      const detail = driveFailureDetail(error);
+      if (!detail) throw error;
+      return fail(
+        session,
+        started,
+        now,
+        redact(`Snapshot could not be saved to Google Drive. ${detail}`, secrets, 500),
+        includesDb,
+      );
+    }
     return {
       hostKeyMismatch: false,
       ok: true,
@@ -150,8 +183,7 @@ export async function captureSnapshot(
       sha256: saved.sha256,
       sizeBytes: saved.sizeBytes,
       location: saved.location,
-      reused: saved.reused,
-      detail: `Snapshot of ${asset} ${opts.plugin}${pluginVersion ? ` ${pluginVersion}` : ""}${includesDb ? " + database" : ""} (${saved.sizeBytes} bytes encrypted)${reuseNote}`,
+      detail: `Snapshot of ${asset} ${opts.plugin}${pluginVersion ? ` ${pluginVersion}` : ""}${includesDb ? " + database" : ""} (${saved.sizeBytes} bytes encrypted, saved to Google Drive)`,
       durationMs: now() - started,
     };
   } finally {
@@ -167,16 +199,27 @@ export async function restoreSnapshot(
     plugin: string;
     includesDb: boolean;
     asset?: SnapshotAsset;
-    location?: string;
+    location: string;
   },
   secret: string,
   deps: SnapshotDeps,
 ): Promise<SnapshotJobResult & { hostKeyMismatch: false }> {
   const now = deps.now ?? Date.now;
   const started = now();
-  const plain = await deps.store.readDecrypted(opts.backupId, deps.encryptionKey, {
-    location: opts.location,
-  });
+  const fileId = driveFileIdOfLocation(opts.location);
+  if (!fileId)
+    return fail(session, started, now, "This snapshot isn't stored on Google Drive.", false);
+  let plain: Buffer | null;
+  try {
+    plain = await downloadSnapshot(await openSnapshotDrive(deps), fileId);
+  } catch (error) {
+    const detail = driveFailureDetail(error);
+    if (detail) return fail(session, started, now, redact(detail, [secret], 500), false);
+    throw error;
+  }
+  if (!plain)
+    return fail(session, started, now, "The snapshot is no longer on Google Drive.", false);
+  const wpOpts = await wpArgvOpts(session, target);
   const files = unzipStore(plain);
   const manifestRaw = files.get("manifest.json");
   if (!manifestRaw) return fail(session, started, now, "Snapshot missing manifest", false);
@@ -217,19 +260,13 @@ export async function restoreSnapshot(
     if (assetFiles.length === 0) {
       if (asset === "plugin") {
         await session.exec(
-          toArgv(
-            { op: "plugin.deactivate", slug: opts.plugin, safe: true },
-            { wpPath: target.wpPath },
-          ),
+          toArgv({ op: "plugin.deactivate", slug: opts.plugin, safe: true }, wpOpts),
           60_000,
         );
       }
       await sftp.rmTree(dirPath).catch(() => undefined);
       await sftp.unlink(filePath).catch(() => undefined);
-      const flush = await session.exec(
-        toArgv({ op: "cache.flush" }, { wpPath: target.wpPath }),
-        60_000,
-      );
+      const flush = await session.exec(toArgv({ op: "cache.flush" }, wpOpts), 60_000);
       const flushNote =
         flush.exitCode === 0 ? "cache flushed" : `cache flush exit ${flush.exitCode}`;
       return {
@@ -287,7 +324,7 @@ export async function restoreSnapshot(
       await sftp.writeFile(sqlPath, sql);
       try {
         const imported = await session.exec(
-          toArgv({ op: "db.import", file: sqlPath }, { wpPath: target.wpPath }),
+          toArgv({ op: "db.import", file: sqlPath }, wpOpts),
           180_000,
         );
         if (imported.exitCode !== 0) {
@@ -306,10 +343,7 @@ export async function restoreSnapshot(
       }
     }
 
-    const flush = await session.exec(
-      toArgv({ op: "cache.flush" }, { wpPath: target.wpPath }),
-      60_000,
-    );
+    const flush = await session.exec(toArgv({ op: "cache.flush" }, wpOpts), 60_000);
     const flushNote = flush.exitCode === 0 ? "cache flushed" : `cache flush exit ${flush.exitCode}`;
 
     await sftp.rmTree(bak).catch(() => undefined);

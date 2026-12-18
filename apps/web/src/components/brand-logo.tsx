@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 /** UlixOps system mark / wordmark (owner brand assets). */
 export function BrandLogo({
   compact = false,
-  href = "/",
+  href = "/dashboard",
   className,
   imgClassName,
   priority = false,

@@ -4,6 +4,7 @@ import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/ca
 const ROLE_LABELS: Record<RoleName, string> = {
   CLIENT_VIEWER: "Client Viewer",
   SUPER_ADMIN: "Super Admin",
+  OWNER: "Owner",
   ADMIN: "Admin",
   DEVELOPER: "Developer",
   VIEWER: "Viewer",

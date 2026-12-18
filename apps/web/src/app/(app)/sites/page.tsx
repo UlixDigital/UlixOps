@@ -1,6 +1,6 @@
 // Spec screen 3: sites list with plugin updates, PHP, vulnerabilities, uptime, connection and
 // health from the steps that collect them.
-import { can, SiteList } from "@ulixops/shared";
+import { SiteList, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { NoAccess } from "@/components/no-access";
 import { apiGet } from "@/lib/api";
@@ -18,7 +18,7 @@ export default async function SitesPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { user } = await requireSession();
-  if (!can(user.role, "sites.view")) return <NoAccess role={user.role} what="sites" />;
+  if (!canUser(user, "sites.view")) return <NoAccess role={user.role} what="sites" />;
   const params = await searchParams;
   const archived = params.archived === "1";
   const host = typeof params.host === "string" ? params.host : "";
@@ -31,8 +31,8 @@ export default async function SitesPage({
 
   return (
     <SitesPageClient
-      canManage={can(user.role, "sites.manage")}
-      canRefresh={can(user.role, "sites.refresh")}
+      canManage={canUser(user, "sites.manage")}
+      canRefresh={canUser(user, "sites.refresh")}
       archived={archived}
       host={host}
       tag={tag}

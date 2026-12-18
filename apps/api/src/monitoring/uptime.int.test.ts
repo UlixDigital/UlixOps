@@ -356,7 +356,7 @@ describe.runIf(TEST_DATABASE_URL)("uptime monitoring (Postgres)", () => {
     await tick();
 
     const overview = await as(v.token).get("/monitoring/uptime").expect(200);
-    expect(overview.body.intervalMinutes).toBe(5);
+    expect(overview.body.intervalMinutes).toBe(1);
     expect(overview.body.sites.map((s: { siteName: string }) => s.siteName)).toEqual([
       "Blog",
       "Shop",

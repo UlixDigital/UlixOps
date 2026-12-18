@@ -1,7 +1,9 @@
 // Install a custom plugin ZIP from the hub store onto a site over SFTP (Build Order step 10).
+import { hasDotDotSegment } from "./path-safety";
 import { type PluginDeployResult, type SshTarget, toArgv } from "@ulixops/shared";
 import { pluginRemotePath, pluginsDir } from "./snapshots";
 import type { SftpFile, SshSession } from "./ssh";
+import { wpArgvOpts } from "./wp-cli";
 import { unzipStore } from "./zip";
 
 const NEW_SUFFIX = ".__ulixops_new__";
@@ -26,15 +28,22 @@ export async function deployPlugin(
     };
   }
 
+  const wpOpts = await wpArgvOpts(session, target);
   const sftp = await session.sftp();
   const live = pluginRemotePath(target.wpPath, opts.plugin);
   const liveFile = `${live}.php`;
   const staging = `${live}${NEW_SUFFIX}`;
   const backup = `${live}${OLD_SUFFIX}`;
+  // What this deploy has actually changed on the site. A failure before the swap must leave the
+  // live plugin alone: only undo the steps that really happened (A225).
+  const moved = { oldAside: false, newInPlace: false };
   try {
     // Clear leftovers from a previous interrupted deploy.
     await rmIfExists(sftp, staging);
     await rmIfExists(sftp, `${staging}.php`);
+    // A previous deploy that died between its two renames left the only good copy in the backup
+    // slot with nothing live: put it back before anything is deleted.
+    await recoverLeftoverBackup(sftp, live, liveFile, backup);
     await rmIfExists(sftp, backup);
     await rmIfExists(sftp, `${backup}.php`);
 
@@ -48,8 +57,10 @@ export async function deployPlugin(
     const existingFile = existingDir ? null : await sftp.stat(liveFile);
     if (existingDir?.isDirectory) {
       await sftp.rename(live, backup);
+      moved.oldAside = true;
     } else if (existingFile && !existingFile.isDirectory) {
       await sftp.rename(liveFile, `${backup}.php`);
+      moved.oldAside = true;
     }
 
     if (payload.kind === "dir") {
@@ -57,13 +68,14 @@ export async function deployPlugin(
     } else {
       await sftp.rename(`${staging}.php`, liveFile);
     }
+    moved.newInPlace = true;
 
     const activated = await session.exec(
-      toArgv({ op: "plugin.activate", slug: opts.plugin }, { wpPath: target.wpPath }),
+      toArgv({ op: "plugin.activate", slug: opts.plugin }, wpOpts),
       60_000,
     );
     if (activated.exitCode !== 0) {
-      await restoreBackup(sftp, live, liveFile, backup, payload.kind);
+      await undoDeploy(sftp, live, liveFile, backup, staging, moved, payload.kind);
       return {
         hostKeyMismatch: false,
         ok: false,
@@ -84,7 +96,7 @@ export async function deployPlugin(
     };
   } catch (error) {
     try {
-      await restoreBackup(sftp, live, liveFile, backup, payload.kind);
+      await undoDeploy(sftp, live, liveFile, backup, staging, moved, payload.kind);
     } catch {
       /* best-effort */
     }
@@ -120,12 +132,12 @@ export function extractPluginFiles(files: Map<string, Buffer>, plugin: string): 
   for (const [raw, data] of files) {
     const name = raw.replace(/^\/+/, "");
     if (name === "manifest.json" || name === "database.sql") continue;
-    if (name.includes("..") || name.startsWith("/") || name.includes("\\")) {
+    if (hasDotDotSegment(name) || name.startsWith("/") || name.includes("\\")) {
       return { ok: false, detail: `Unsafe path in ZIP: ${name.slice(0, 80)}` };
     }
     if (name.startsWith(snapshotPrefix)) {
       const rel = name.slice(snapshotPrefix.length);
-      if (!rel || rel.includes("..")) {
+      if (!rel || hasDotDotSegment(rel)) {
         return { ok: false, detail: `Unsafe plugin path: ${name.slice(0, 80)}` };
       }
       dirFiles.push({ path: rel, data });
@@ -133,7 +145,7 @@ export function extractPluginFiles(files: Map<string, Buffer>, plugin: string): 
       singleFile = data;
     } else if (name.startsWith(registryPrefix)) {
       const rel = name.slice(registryPrefix.length);
-      if (!rel || rel.includes("..")) {
+      if (!rel || hasDotDotSegment(rel)) {
         return { ok: false, detail: `Unsafe plugin path: ${name.slice(0, 80)}` };
       }
       dirFiles.push({ path: rel, data });
@@ -164,23 +176,44 @@ async function rmIfExists(
   else await sftp.unlink(remote);
 }
 
-async function restoreBackup(
-  sftp: Awaited<ReturnType<SshSession["sftp"]>>,
+type Sftp = Awaited<ReturnType<SshSession["sftp"]>>;
+
+/** Put back an old copy a crashed deploy left in the backup slot when nothing is live. */
+async function recoverLeftoverBackup(
+  sftp: Sftp,
   live: string,
   liveFile: string,
   backup: string,
+): Promise<void> {
+  const bakDir = await sftp.stat(backup);
+  if (bakDir?.isDirectory && !(await sftp.stat(live)) && !(await sftp.stat(liveFile)))
+    await sftp.rename(backup, live);
+  const bakFile = await sftp.stat(`${backup}.php`);
+  if (bakFile && !bakFile.isDirectory && !(await sftp.stat(live)) && !(await sftp.stat(liveFile)))
+    await sftp.rename(`${backup}.php`, liveFile);
+}
+
+/**
+ * Undo only what this deploy did. Before the swap nothing live was touched, so only the staging
+ * copy goes. After it, the new copy is removed and the moved-aside original is put back.
+ */
+async function undoDeploy(
+  sftp: Sftp,
+  live: string,
+  liveFile: string,
+  backup: string,
+  staging: string,
+  moved: { oldAside: boolean; newInPlace: boolean },
   kind: "dir" | "file",
 ): Promise<void> {
-  if (kind === "dir") {
-    await rmIfExists(sftp, live);
-    await rmIfExists(sftp, `${live}${NEW_SUFFIX}`);
-    const bak = await sftp.stat(backup);
-    if (bak?.isDirectory) await sftp.rename(backup, live);
-  } else {
-    await rmIfExists(sftp, liveFile);
-    await rmIfExists(sftp, `${live}${NEW_SUFFIX}.php`);
-    const bak = await sftp.stat(`${backup}.php`);
-    if (bak && !bak.isDirectory) await sftp.rename(`${backup}.php`, liveFile);
+  await rmIfExists(sftp, staging);
+  await rmIfExists(sftp, `${staging}.php`);
+  if (moved.newInPlace) await rmIfExists(sftp, kind === "dir" ? live : liveFile);
+  if (moved.oldAside) {
+    const bakDir = await sftp.stat(backup);
+    if (bakDir?.isDirectory) await sftp.rename(backup, live);
+    const bakFile = await sftp.stat(`${backup}.php`);
+    if (bakFile && !bakFile.isDirectory) await sftp.rename(`${backup}.php`, liveFile);
   }
 }
 

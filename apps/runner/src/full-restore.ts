@@ -23,6 +23,7 @@ import { runFullBackup, secretOrNull } from "./full-backup";
 import { clearMaintenanceFile } from "./maintenance";
 import { redact } from "./redact";
 import type { SshSession } from "./ssh";
+import { wpArgvOpts } from "./wp-cli";
 import type { Vault } from "./vault";
 
 const STREAM_TIMEOUT_MS = 5 * 60 * 60_000;
@@ -136,6 +137,7 @@ export async function runFullRestore(
   );
   const dbFile = `/tmp/ulixops-${job.sourceBackupId}.sql`;
   const wpPath = target.wpPath;
+  const wpOpts = await wpArgvOpts(session, target);
   let touched = false;
 
   try {
@@ -201,7 +203,7 @@ export async function runFullRestore(
     };
     touched = true;
     await session
-      .exec(toArgv({ op: "maintenance", on: true }, { wpPath }), 60_000)
+      .exec(toArgv({ op: "maintenance", on: true }, wpOpts), 60_000)
       .catch(() => undefined);
 
     if (doDb) {
@@ -221,7 +223,7 @@ export async function runFullRestore(
         // Another environment's tables must land where this WordPress looks for them.
         const [dump, here] = await Promise.all([
           session.exec(toArgv({ op: "restore.dump-prefix", dbFile }), 60_000),
-          session.exec(toArgv({ op: "db.prefix" }, { wpPath }), 60_000),
+          session.exec(toArgv({ op: "db.prefix" }, wpOpts), 60_000),
         ]);
         const dumpPrefix = /([A-Za-z0-9_]*)options/.exec(dump.stdout)?.[1];
         const sitePrefix = here.stdout.trim();
@@ -244,7 +246,7 @@ export async function runFullRestore(
             ),
           );
         // Drop tables that exist only on this environment before the other dump lands (A174).
-        const reset = await session.exec(toArgv({ op: "db.reset" }, { wpPath }), IMPORT_TIMEOUT_MS);
+        const reset = await session.exec(toArgv({ op: "db.reset" }, wpOpts), IMPORT_TIMEOUT_MS);
         if (reset.exitCode !== 0)
           return fail(
             clean(
@@ -255,7 +257,7 @@ export async function runFullRestore(
       }
       state.changed = true;
       const imported = await session.exec(
-        toArgv({ op: "db.import", file: dbFile }, { wpPath }),
+        toArgv({ op: "db.import", file: dbFile }, wpOpts),
         IMPORT_TIMEOUT_MS,
       );
       if (imported.exitCode !== 0)
@@ -266,7 +268,7 @@ export async function runFullRestore(
           const replaced = await session.exec(
             toArgv(
               { op: "db.search-replace", from: job.rewrite.from, to: job.rewrite.to, escaped },
-              { wpPath },
+              wpOpts,
             ),
             IMPORT_TIMEOUT_MS,
           );
@@ -320,7 +322,7 @@ export async function runFullRestore(
     }
 
     await report({ phase: "finishing", percent: 98 }, true);
-    await session.exec(toArgv({ op: "cache.flush" }, { wpPath }), 60_000).catch(() => undefined);
+    await session.exec(toArgv({ op: "cache.flush" }, wpOpts), 60_000).catch(() => undefined);
     const what =
       job.scope === "ALL"
         ? "the database and files"
@@ -355,13 +357,18 @@ export async function runFullRestore(
     );
   } finally {
     // Leave the site out of maintenance, and the dump never stays in /tmp.
-    if (touched) await restoreCleanup(session, wpPath, dbFile);
+    if (touched) await restoreCleanup(session, wpOpts, dbFile);
   }
 }
 
-async function restoreCleanup(session: SshSession, wpPath: string, dbFile: string) {
+async function restoreCleanup(
+  session: SshSession,
+  wpOpts: { wpPath: string; wpCliPhp?: string | null; wpBin?: string },
+  dbFile: string,
+) {
+  const { wpPath } = wpOpts;
   await session
-    .exec(toArgv({ op: "maintenance", on: false }, { wpPath }), 60_000)
+    .exec(toArgv({ op: "maintenance", on: false }, wpOpts), 60_000)
     .catch(() => undefined);
   try {
     const fs = await session.sftp();

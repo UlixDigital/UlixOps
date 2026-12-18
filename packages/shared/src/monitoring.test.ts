@@ -12,10 +12,11 @@ import {
   nextUptimeState,
   PublicHostname,
   UPTIME_DOWN_AFTER,
+  uptimeEveryLabel,
   uptimePercent,
   uptimeStatusOk,
 } from "./monitoring";
-import { MONITOR_QUEUE, queueForJob, REMOTE_QUEUE, RunnerJob } from "./queue";
+import { DNS_QUEUE, MONITOR_QUEUE, queueForJob, REMOTE_QUEUE, RunnerJob } from "./queue";
 
 const NOW = new Date(Date.UTC(2026, 9, 31, 12, 0, 0));
 const inDays = (d: number) => new Date(NOW.getTime() + d * 24 * 60 * 60_000);
@@ -124,7 +125,10 @@ describe("expiry thresholds", () => {
     expect(alertLevel(2)).toBe(3);
     expect(alertLevel(1)).toBe(1);
     expect(alertLevel(0)).toBe(0);
-    expect(alertLevel(-5)).toBe(0);
+    expect(alertLevel(-5)).toBe(-1);
+    // Expired alerts even after the "0 days" alert for the same date.
+    const gone = inDays(-1);
+    expect(expiryAlertDue(-1, { level: 0, forDate: gone }, gone)).toBe(true);
   });
 
   it("alerts once per threshold and starts over after a renewal", () => {
@@ -203,8 +207,16 @@ describe("uptime", () => {
     expect(nextUptimeState({ failures: 4, down: true }, true, true).closed).toBe(true);
   });
 
+  it("says every minute when the interval is one minute (A207)", () => {
+    expect(uptimeEveryLabel(1)).toBe("every minute");
+    expect(uptimeEveryLabel(5)).toBe("every 5 minutes");
+  });
+
   it("rounds uptime down so a single failure never shows as 100%", () => {
     expect(uptimePercent(0, 0)).toBeNull();
+    // Float error used to give 56.99 / 68.99 for these (A225).
+    expect(uptimePercent(100, 43)).toBe(57);
+    expect(uptimePercent(100, 31)).toBe(69);
     expect(uptimePercent(288, 0)).toBe(100);
     expect(uptimePercent(8640, 1)).toBe(99.98);
     expect(uptimePercent(4, 1)).toBe(75);
@@ -229,6 +241,9 @@ describe("uptime", () => {
     expect(RunnerJob.safeParse({ type: "monitor.uptime", probes: [] }).success).toBe(false);
     expect(queueForJob("monitor.uptime")).toBe(MONITOR_QUEUE);
     expect(queueForJob("monitor.expiry")).toBe(REMOTE_QUEUE);
+    // Cloudflare calls never wait behind the every-minute uptime sweep (A208).
+    for (const type of ["dns.zones", "dns.records", "dns.apply", "dns.purge"] as const)
+      expect(queueForJob(type)).toBe(DNS_QUEUE);
     expect(queueForJob("site.test")).toBe(REMOTE_QUEUE);
   });
 });

@@ -1,11 +1,12 @@
 // Backups → Restore (A152): put a site back from its Google Drive backup, with a second Admin's
 // approval and a safety copy first; and every restore with its progress and result.
+import { widthPct } from "@/lib/pct-class";
 import {
-  can,
   RecordId,
   RESTORE_SCOPE_LABELS,
   RestoreOverview,
   type RestoreView,
+  canUser,
 } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -15,6 +16,7 @@ import { EnvBadge } from "@/components/env-badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
+import { ComingSoon } from "@/components/coming-soon";
 import { apiAuth, requireSession } from "@/lib/auth";
 import { RESTORE_PHASE, RESTORE_STATUS } from "@/lib/backups";
 import { formatUtc, timeAgo } from "@/lib/format";
@@ -55,8 +57,7 @@ function Progress({ restore }: { restore: RestoreView }) {
         className="h-2 overflow-hidden rounded-full bg-muted"
       >
         <div
-          className="h-full rounded-full bg-primary transition-[width] duration-150"
-          style={{ width: `${Math.max(2, restore.progress)}%` }}
+          className={`h-full rounded-full bg-primary transition-[width] duration-150 ${widthPct(Math.max(2, restore.progress))}`}
         />
       </div>
     </div>
@@ -154,12 +155,13 @@ export default async function RestorePage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const { user } = await requireSession();
+  const { user, org } = await requireSession();
+  if (!org.isPlatform) return <ComingSoon what="Restore from a Google Drive backup" />;
   const pre = RecordId.safeParse((await searchParams).backup);
   const res = await apiGet("/full-backups/restores", RestoreOverview, await apiAuth(), {
     timeoutMs: 20_000,
   });
-  const canRestore = can(user.role, "backups.restore");
+  const canRestore = canUser(user, "backups.restore");
   const header = (
     <>
       <div>

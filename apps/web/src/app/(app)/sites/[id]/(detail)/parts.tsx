@@ -73,7 +73,6 @@ export function RefreshInventory({ siteId, env }: { siteId: string; env: Environ
       pendingLabel="Reading inventory…"
       variant="outline"
       // Fast path skips update servers (~10–30s on WP Engine).
-      expectedMs={20_000}
     >
       <input type="hidden" name="siteId" value={siteId} />
       <input type="hidden" name="kind" value={env.kind} />
@@ -90,7 +89,6 @@ export function CheckInventoryUpdates({ siteId, env }: { siteId: string; env: En
       submitLabel="Check for updates"
       pendingLabel="Checking for updates…"
       variant="outline"
-      expectedMs={60_000}
     >
       <input type="hidden" name="siteId" value={siteId} />
       <input type="hidden" name="kind" value={env.kind} />

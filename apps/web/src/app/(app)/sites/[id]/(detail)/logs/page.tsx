@@ -1,10 +1,11 @@
 // Spec screen 5, Logs: the PHP error log (Phase 4 step 1, A159) and job logs [P1] for remote work
 // on this site (output redacted by the runner).
-import { can, ErrorLogView, SiteJobList } from "@ulixops/shared";
+import { ErrorLogView, SiteJobList, canUser } from "@ulixops/shared";
 import Link from "next/link";
 import { readErrorLogAction, setLoggingAction } from "@/app/(app)/monitoring/php-errors/actions";
 import { ActionForm } from "@/components/action-form";
-import { ErrorGroupList, LoggingBadge } from "@/components/php-errors";
+import { PagedErrorGroups } from "@/components/paged-error-groups";
+import { LoggingBadge } from "@/components/php-errors";
 import type { Metadata } from "next";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Notice } from "@/components/ui/notice";
@@ -37,8 +38,8 @@ export default async function LogsPage({
     apiGet(`/sites/${site.id}/jobs?limit=50`, SiteJobList, auth),
     apiGet(`/sites/${site.id}/php-errors?kind=${kind.toLowerCase()}`, ErrorLogView, auth),
   ]);
-  const canRead = can(user.role, "sites.refresh") && !site.archived;
-  const canSwitch = can(user.role, "sites.manage") && !site.archived;
+  const canRead = canUser(user, "sites.refresh") && !site.archived;
+  const canSwitch = canUser(user, "sites.manage") && !site.archived;
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -148,7 +149,7 @@ export default async function LogsPage({
                   must-use plugin (private log under wp-content/ulixops-logs/).
                 </p>
               ) : log.data.groups.length > 0 ? (
-                <ErrorGroupList groups={log.data.groups} />
+                <PagedErrorGroups groups={log.data.groups} />
               ) : (
                 log.data.readAt &&
                 log.data.fileFound && (

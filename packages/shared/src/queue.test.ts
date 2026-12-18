@@ -7,14 +7,29 @@ const target = {
   user: "clientsite",
   wpPath: "/home/wpe-user/sites/clientsite",
   credentialRef: "SSH_KEY_CLIENTSITE",
+  vaultScope: "platform",
   hostKey: null,
 };
 
 describe("runner jobs", () => {
+  it("requires a vault scope on every SSH target and credential job (A199)", () => {
+    const { vaultScope: _, ...unscoped } = target;
+    expect(RunnerJob.safeParse({ type: "site.test", target: unscoped }).success).toBe(false);
+    expect(RunnerJob.safeParse({ type: "credentials.list" }).success).toBe(false);
+    for (const scope of ["", "PLATFORM", "org_ulix_digital", "a/b", "x".repeat(50)]) {
+      expect(SshTarget.safeParse({ ...target, vaultScope: scope }).success).toBe(false);
+    }
+    expect(
+      SshTarget.safeParse({ ...target, vaultScope: "cmacmecompanyaaaaaaaaaaaa" }).success,
+    ).toBe(true);
+  });
+
   it("accepts every job type with a valid target", () => {
     for (const job of [
-      { type: "credentials.list" },
-      { type: "credentials.create", name: "SSH_KEY_NEW" },
+      { type: "credentials.list", vaultScope: "platform" },
+      { type: "credentials.create", vaultScope: "platform", name: "SSH_KEY_NEW" },
+      { type: "credentials.publicKey", vaultScope: "platform", name: "SSH_KEY_NEW" },
+      { type: "credentials.delete", vaultScope: "platform", name: "SSH_KEY_NEW" },
       { type: "site.test", target },
       { type: "site.inventory", target },
       { type: "site.inventory", target, checkUpdates: true },
@@ -36,7 +51,7 @@ describe("runner jobs", () => {
     { type: "site.inventory" },
     { type: "remote.command", target, command: { op: "plugin.activate", slug: "--all" } },
     { type: "remote.command", target, command: { op: "eval", code: "x" } },
-    { type: "credentials.create", name: "ssh-key; rm -rf /" },
+    { type: "credentials.create", vaultScope: "platform", name: "ssh-key; rm -rf /" },
   ])("rejects %j", (job) => {
     expect(RunnerJob.safeParse(job).success).toBe(false);
   });
@@ -74,8 +89,10 @@ describe("runner jobs", () => {
     const job = {
       type: "site.visual.capture" as const,
       checkId: "abc123",
+      environmentId: "env123",
       mode: "before" as const,
       pages: [{ path: "/", url: "https://example.com/", role: "home" as const }],
+      discovery: { enabled: true, maxPages: 10, include: [], exclude: ["/cart/*"] },
       sshHost: "example.com",
       viewportWidth: 1280,
       viewportHeight: 720,

@@ -15,7 +15,7 @@ import {
 import { audit } from "../audit";
 import { Router } from "express";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
-import { activeSiteWhereForUser } from "../sites/access";
+import { activeSiteWhereForUser, findSiteForUser, siteWhereForUser } from "../sites/access";
 import {
   certificateView,
   domainViews,
@@ -49,7 +49,7 @@ export function siteMonitoringRouter(deps: ExpiryDeps): Router {
     const id = RecordId.safeParse(req.params.id);
     const envs = id.success
       ? await db.siteEnvironment.findMany({
-          where: { siteId: id.data },
+          where: { siteId: id.data, site: siteWhereForUser(sessionOf(req).user) },
           include: { site: { select: { id: true, name: true } }, sslCertificate: true },
           orderBy: { kind: "asc" },
         })
@@ -65,14 +65,14 @@ export function siteMonitoringRouter(deps: ExpiryDeps): Router {
     const body: SiteExpiryView = {
       status: await readExpiryStatus(db),
       certificates,
-      domains: await domainViews(db, certificates, at),
+      domains: await domainViews(db, certificates, at, sessionOf(req).user.orgId),
     };
     res.json(body);
   });
 
   router.post("/:id/expiry-check", authorize("sites.refresh", deps), async (req, res) => {
     const id = RecordId.safeParse(req.params.id);
-    const site = id.success ? await db.site.findUnique({ where: { id: id.data } }) : null;
+    const site = id.success ? await findSiteForUser(db, sessionOf(req).user, id.data) : null;
     if (!site) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -95,7 +95,7 @@ export function siteMonitoringRouter(deps: ExpiryDeps): Router {
 
   router.get("/:id/uptime", authorize("sites.view", deps), async (req, res) => {
     const id = RecordId.safeParse(req.params.id);
-    const site = id.success ? await db.site.findUnique({ where: { id: id.data } }) : null;
+    const site = id.success ? await findSiteForUser(db, sessionOf(req).user, id.data) : null;
     if (!site) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -127,7 +127,7 @@ export function siteMonitoringRouter(deps: ExpiryDeps): Router {
 
   router.post("/:id/uptime-check", authorize("sites.refresh", deps), async (req, res) => {
     const id = RecordId.safeParse(req.params.id);
-    const site = id.success ? await db.site.findUnique({ where: { id: id.data } }) : null;
+    const site = id.success ? await findSiteForUser(db, sessionOf(req).user, id.data) : null;
     if (!site) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -156,8 +156,8 @@ export function siteMonitoringRouter(deps: ExpiryDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const env = await db.siteEnvironment.findUnique({
-      where: { siteId_kind: { siteId: id.data, kind: "PRODUCTION" } },
+    const env = await db.siteEnvironment.findFirst({
+      where: { siteId: id.data, kind: "PRODUCTION", site: siteWhereForUser(sessionOf(req).user) },
     });
     if (!env) {
       res.status(404).json({ error: "not_found" });
@@ -168,7 +168,7 @@ export function siteMonitoringRouter(deps: ExpiryDeps): Router {
       where: { id: env.id },
       data: { uptimeEnabled: body.data.enabled },
     });
-    if (!body.data.enabled) await endMonitoring(db, env.id, at);
+    if (!body.data.enabled) await endMonitoring(db, env.id, at, deps.notifier);
     await audit(
       db,
       {
@@ -215,7 +215,7 @@ export function monitoringRouter(deps: ExpiryDeps): Router {
     const body: ExpiryOverview = {
       status: await readExpiryStatus(db),
       certificates,
-      domains: await domainViews(db, certificates, at),
+      domains: await domainViews(db, certificates, at, sessionOf(req).user.orgId),
       unchecked,
     };
     res.json(body);
@@ -252,10 +252,15 @@ export function monitoringRouter(deps: ExpiryDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const done = await setManualDomainExpiry(deps, domain.data, body.data.expiresAt, {
-      userId: sessionOf(req).user.id,
-      ip: clientIpOf(req),
-    });
+    const user = sessionOf(req).user;
+    const done = await setManualDomainExpiry(
+      deps,
+      domain.data,
+      body.data.expiresAt,
+      { userId: user.id, ip: clientIpOf(req) },
+      activeSiteWhereForUser(user),
+      user.orgId,
+    );
     res.status(done.ok ? 200 : 404).json(done.ok ? { ok: true } : { error: "not_found" });
   });
 

@@ -1,6 +1,6 @@
 // Spec screen 8: a plugin's version history and which version each site runs. "Update outdated
 // sites" opens the deploy wizard with the outdated production sites picked.
-import { can, PluginDetail } from "@ulixops/shared";
+import { PluginDetail, canUser } from "@ulixops/shared";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -9,16 +9,17 @@ import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { apiGet } from "@/lib/api";
 import { apiAuth, requireSession } from "@/lib/auth";
-import { formatUtc } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { SitesTable } from "./sites-table";
 import { STATUS } from "./status";
+import { VersionsList } from "./versions-list";
+import { BackLink } from "@/components/back-link";
 
 export const metadata: Metadata = { title: "Plugin · UlixOps" };
 
 export default async function PluginPage({ params }: { params: Promise<{ slug: string }> }) {
   const { user } = await requireSession();
-  if (!can(user.role, "plugins.view"))
+  if (!canUser(user, "plugins.view"))
     return <NoAccess role={user.role} what="the plugin registry" />;
   const { slug } = await params;
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(slug)) notFound();
@@ -26,6 +27,7 @@ export default async function PluginPage({ params }: { params: Promise<{ slug: s
   if (!res.ok) notFound();
   const plugin = res.data;
   const counts = plugin.production;
+  const canDelete = canUser(user, "plugins.delete");
   const inUse = new Map<string, number>();
   for (const row of plugin.sites)
     if (row.installedVersion)
@@ -33,9 +35,7 @@ export default async function PluginPage({ params }: { params: Promise<{ slug: s
 
   return (
     <div className="grid gap-4">
-      <Link href="/plugins" className="text-sm text-muted-foreground hover:text-foreground">
-        ← Plugins
-      </Link>
+      <BackLink href="/plugins">Plugins</BackLink>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="grid gap-1">
           <h1 className="text-xl font-semibold tracking-tight">{plugin.name}</h1>
@@ -46,12 +46,12 @@ export default async function PluginPage({ params }: { params: Promise<{ slug: s
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {can(user.role, "plugins.upload") && (
+          {canUser(user, "plugins.upload") && (
             <Link href="/plugins/upload" className={buttonVariants({ variant: "outline" })}>
               Upload new version
             </Link>
           )}
-          {(can(user.role, "deploy.single") || can(user.role, "deploy.bulk.request")) &&
+          {(canUser(user, "deploy.single") || canUser(user, "deploy.bulk.request")) &&
             plugin.latestVersion &&
             counts.outdated > 0 && (
               <Link
@@ -99,45 +99,17 @@ export default async function PluginPage({ params }: { params: Promise<{ slug: s
         <CardHeader>
           <CardTitle className="text-base">Version history</CardTitle>
           <CardDescription>
-            Highest version first. Checksums are SHA-256 of the uploaded ZIP.
+            Highest version first. Checksums are SHA-256 of the uploaded ZIP
+            {canDelete ? "; Super Admins can delete selected versions." : "."}
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ol className="grid gap-3">
-            {plugin.versions.map((v) => (
-              <li key={v.version} className="grid gap-2 rounded-lg border p-3 text-sm">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono font-semibold">{v.version}</span>
-                  {v.version === plugin.latestVersion && (
-                    <span
-                      className={cn(
-                        "rounded-md px-1.5 py-0.5 text-xs font-medium",
-                        STATUS.latest.tone,
-                      )}
-                    >
-                      Latest
-                    </span>
-                  )}
-                  {v.dbChanging && (
-                    <span className="rounded-md bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning">
-                      Changes the database
-                    </span>
-                  )}
-                  <span className="ml-auto text-xs text-muted-foreground">
-                    {formatUtc(v.createdAt)}
-                    {v.uploadedBy && ` · ${v.uploadedBy.email}`} · {(v.sizeBytes / 1024).toFixed(0)}{" "}
-                    KB
-                    {v.requiresWp && ` · WP ${v.requiresWp}+`}
-                    {v.requiresPhp && ` · PHP ${v.requiresPhp}+`}
-                  </span>
-                </div>
-                <p className="font-mono text-xs break-all text-muted-foreground">
-                  sha256 {v.sha256}
-                </p>
-                <p className="whitespace-pre-wrap">{v.changelog}</p>
-              </li>
-            ))}
-          </ol>
+          <VersionsList
+            slug={plugin.slug}
+            versions={plugin.versions}
+            latestVersion={plugin.latestVersion}
+            canDelete={canDelete}
+          />
         </CardContent>
       </Card>
     </div>

@@ -24,6 +24,30 @@ export const CoreVersion = z.string().regex(/^\d{1,2}\.\d{1,2}(\.\d{1,3})?$/);
 export const WpPath = z.string().regex(/^\/(?!.*\.\.)[A-Za-z0-9._/-]{0,250}$/);
 
 /**
+ * Absolute path to a PHP CLI binary for WP-CLI (A186).
+ * Used when the default `php` lacks mysqli (e.g. SWCP PHP 8.4 CLI vs 8.2).
+ */
+export const PhpBinary = z
+  .string()
+  .regex(/^\/(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/)
+  .refine((p) => /(^|\/)php(\d+(\.\d+)?)?$/.test(p), "Must be a php binary path");
+export type PhpBinary = z.infer<typeof PhpBinary>;
+
+/**
+ * Absolute path to the `wp` script/phar on the host (from `which wp`, A186).
+ * Required when invoking WP-CLI as `<php> <wpBin> …` so a shebang `#!/usr/bin/env php`
+ * cannot force the broken default CLI.
+ */
+export const WpBin = z
+  .string()
+  .regex(/^\/(?!.*\.\.)[A-Za-z0-9._+/-]{1,300}$/)
+  .refine(
+    (p) => /(^|\/)wp([.-][A-Za-z0-9._+-]+)?$/.test(p) || p.endsWith(".phar"),
+    "Must be a wp binary path",
+  );
+export type WpBin = z.infer<typeof WpBin>;
+
+/**
  * A site address without the scheme, for search-replace across environments (A157): host,
  * optional port, optional path ("shop.com", "stg.wpenginepowered.com", "example.com/axiom").
  */
@@ -158,11 +182,24 @@ export type Command = z.infer<typeof Command>;
 
 // Returns an argv array (never a shell string). The runner passes args safely.
 // With `wpPath`, WP-CLI is pointed at that install (`--path=`), validated like every argument.
-export function toArgv(input: unknown, opts: { wpPath?: string } = {}): string[] {
+// With `wpCliPhp` + `wpBin`, WP-CLI runs as `<php> <wpBin> …` so a shebang phar cannot
+// pick the host default `php` (A186; `WP_CLI_PHP` is ignored by `#!/usr/bin/env php` wraps).
+export function toArgv(
+  input: unknown,
+  opts: { wpPath?: string; wpCliPhp?: string | null; wpBin?: string | null } = {},
+): string[] {
   const argv = commandArgv(Command.parse(input));
-  // --path= is for WP-CLI only; other programs (tar) carry their paths in the command itself.
-  if (opts.wpPath === undefined || argv[0] !== "wp") return argv;
-  return ["wp", `--path=${WpPath.parse(opts.wpPath)}`, ...argv.slice(1)];
+  // --path= / php+wpBin are for WP-CLI only; other programs (tar) carry paths in the command.
+  if (argv[0] !== "wp") return argv;
+  const withPath =
+    opts.wpPath === undefined
+      ? argv
+      : ["wp", `--path=${WpPath.parse(opts.wpPath)}`, ...argv.slice(1)];
+  if (!opts.wpCliPhp) return withPath;
+  if (!opts.wpBin) {
+    throw new Error("wpBin is required when wpCliPhp is set");
+  }
+  return [PhpBinary.parse(opts.wpCliPhp), WpBin.parse(opts.wpBin), ...withPath.slice(1)];
 }
 
 const SKIP_CODE = ["--skip-plugins", "--skip-themes"];

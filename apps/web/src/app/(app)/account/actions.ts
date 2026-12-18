@@ -1,16 +1,19 @@
 "use server";
 import {
+  AVATAR_MAX_BYTES,
+  AVATAR_TYPES,
   Ok,
   PasskeyView,
   RecordId,
   RegistrationCredential,
   WebAuthnOptions,
 } from "@ulixops/shared";
+import { z } from "zod";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import type { ActionState } from "@/components/action-form";
-import { apiSend } from "@/lib/api";
+import { apiPutBytes, apiSend } from "@/lib/api";
 import { apiAuth, clearCookie, COOKIES, requestContext } from "@/lib/auth";
 import { setFlash } from "@/lib/flash";
 import { errorMessage } from "@/lib/messages";
@@ -128,5 +131,35 @@ export async function removePasskeyAction(
   if (!res.ok) return { error: errorMessage(res.error) };
   await setFlash("Passkey removed");
   revalidatePath("/account");
+  return {};
+}
+
+const AvatarResult = Ok.extend({ avatarVersion: z.number().int() });
+
+/** The browser already shrank the picture; the API still checks what the bytes really are. */
+export async function setAvatarAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const file = form.get("avatar");
+  if (!(file instanceof File) || file.size === 0) return { error: "Choose a picture first." };
+  if (file.size > AVATAR_MAX_BYTES) return { error: "That picture is too large (256 KB at most)." };
+  const type = AVATAR_TYPES.find((t) => t === file.type);
+  if (!type) return { error: "Use a PNG, JPEG or WebP picture." };
+  const res = await apiPutBytes(
+    "/account/avatar",
+    await file.arrayBuffer(),
+    type,
+    AvatarResult,
+    await apiAuth(),
+  );
+  if (!res.ok) return { error: "That picture couldn't be saved. Try another one." };
+  await setFlash("Profile picture saved");
+  revalidatePath("/", "layout");
+  return {};
+}
+
+export async function removeAvatarAction(): Promise<ActionState> {
+  const res = await apiSend("DELETE", "/account/avatar", undefined, AvatarResult, await apiAuth());
+  if (!res.ok) return { error: errorMessage(res.error) };
+  await setFlash("Profile picture removed");
+  revalidatePath("/", "layout");
   return {};
 }

@@ -4,6 +4,9 @@ import { CreateDeploymentRequest, deploymentNeedsApproval } from "./deployments"
 describe("deploymentNeedsApproval", () => {
   it("requires a second Admin for two or more production sites", () => {
     expect(deploymentNeedsApproval(1)).toBe(false);
+    // Splitting a bulk rollout into one-site rollouts still ends in approval (A229).
+    expect(deploymentNeedsApproval(1, 4)).toBe(false);
+    expect(deploymentNeedsApproval(1, 5)).toBe(true);
     expect(deploymentNeedsApproval(2)).toBe(true);
     expect(deploymentNeedsApproval(27)).toBe(true);
   });

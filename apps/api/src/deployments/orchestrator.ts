@@ -1,18 +1,17 @@
 // Runs a deployment through snapshot → deploy → health → optional rollback (spec §6.4).
-import { randomUUID } from "node:crypto";
+import { claimEnvLock, releaseEnvLock } from "../sites/env-lock";
 import {
   buildHealthUrls,
   healthFetchOrigin,
   HealthJobResult,
   PluginDeployResult,
-  SITE_JOB_STALE_MS,
   SnapshotJobResult,
   type TargetStatus,
 } from "@ulixops/shared";
 import { audit } from "../audit";
+import { logBackgroundError } from "../background";
 import type { Db } from "../db";
 import type { SiteEnvironment } from "../generated/prisma/client";
-import { Prisma } from "../generated/prisma/client";
 import { readHealthSettings } from "../health/settings";
 import { adminUserIds } from "../notifications/dispatch";
 import type { SecurityNotifier } from "../notify";
@@ -22,6 +21,7 @@ import { readRetentionDays } from "../snapshots/retention";
 import type { SnapshotStore } from "../snapshots/store";
 import { finishAfterVisualCheck, startBeforeVisualCheck } from "../visual/service";
 import type { VisualStore } from "../visual/store";
+import { sshTargetOf } from "../sites/ssh-target";
 
 const SNAPSHOT_TIMEOUT_MS = 120_000;
 const DEPLOY_TIMEOUT_MS = 120_000;
@@ -45,7 +45,9 @@ const running = new Set<string>();
 export function kickDeployment(deps: OrchestratorDeps, deploymentId: string): void {
   if (running.has(deploymentId)) return;
   running.add(deploymentId);
-  void processDeployment(deps, deploymentId).finally(() => running.delete(deploymentId));
+  void processDeployment(deps, deploymentId)
+    .catch(logBackgroundError("deployment orchestrator"))
+    .finally(() => running.delete(deploymentId));
 }
 
 async function processDeployment(deps: OrchestratorDeps, deploymentId: string): Promise<void> {
@@ -72,10 +74,12 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
 
       if (deployment.status === "QUEUED") {
         const firstStart = !deployment.startedAt;
-        await db.deployment.update({
-          where: { id: deploymentId },
+        // Conditional: a Cancel or Pause that landed since the read above must win (A225).
+        const started = await db.deployment.updateMany({
+          where: { id: deploymentId, status: "QUEUED" },
           data: { status: "RUNNING", startedAt: deployment.startedAt ?? now() },
         });
+        if (started.count === 0) continue;
         if (firstStart) {
           await emitDeploy(deps, {
             kind: "deployment.started",
@@ -84,6 +88,7 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
             severity: "info",
             deploymentId,
             requestedById: deployment.requestedById,
+            orgId: deployment.orgId,
             siteIds: [...new Set(deployment.targets.map((t) => t.siteId))],
           });
         }
@@ -102,13 +107,14 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
           const failed = deployment.targets.some(
             (t) => t.status === "FAILED" || t.status === "ROLLED_BACK",
           );
-          await db.deployment.update({
-            where: { id: deploymentId },
+          const finished = await db.deployment.updateMany({
+            where: { id: deploymentId, status: { in: ["QUEUED", "RUNNING"] } },
             data: {
               status: failed ? "FAILED" : "SUCCEEDED",
               finishedAt: now(),
             },
           });
+          if (finished.count === 0) return; // cancelled or paused meanwhile: keep that state
           const siteIds = [...new Set(deployment.targets.map((t) => t.siteId))];
           if (failed) {
             await emitDeploy(deps, {
@@ -118,6 +124,7 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
               severity: "critical",
               deploymentId,
               requestedById: deployment.requestedById,
+              orgId: deployment.orgId,
               siteIds,
             });
           } else {
@@ -128,6 +135,7 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
               severity: "info",
               deploymentId,
               requestedById: deployment.requestedById,
+              orgId: deployment.orgId,
               siteIds,
             });
           }
@@ -152,10 +160,12 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
         });
 
         if (!outcome.ok && deployment.pauseOnFailure) {
-          await db.deployment.update({
-            where: { id: deploymentId },
+          // Only a running rollout pauses: one cancelled during this target stays cancelled.
+          const paused = await db.deployment.updateMany({
+            where: { id: deploymentId, status: "RUNNING" },
             data: { status: "PAUSED" },
           });
+          if (paused.count === 0) return;
           await db.deploymentTarget.updateMany({
             where: { deploymentId, status: "QUEUED" },
             data: { status: "PAUSED" },
@@ -168,6 +178,7 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
               severity: "warning",
               deploymentId,
               requestedById: deployment.requestedById,
+              orgId: deployment.orgId,
               siteIds: [target.siteId],
             });
           } else {
@@ -178,6 +189,7 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
               severity: "critical",
               deploymentId,
               requestedById: deployment.requestedById,
+              orgId: deployment.orgId,
               siteIds: [target.siteId],
             });
           }
@@ -189,10 +201,13 @@ async function processDeployment(deps: OrchestratorDeps, deploymentId: string): 
     console.error(
       `deploy: orchestrator failed for ${deploymentId}: ${error instanceof Error ? error.name : typeof error}`,
     );
-    await db.deployment.updateMany({
-      where: { id: deploymentId, status: { in: ["QUEUED", "RUNNING"] } },
-      data: { status: "FAILED", finishedAt: now() },
-    });
+    // If the database is what failed, this write can fail too: it must not escape (A225).
+    await db.deployment
+      .updateMany({
+        where: { id: deploymentId, status: { in: ["QUEUED", "RUNNING"] } },
+        data: { status: "FAILED", finishedAt: now() },
+      })
+      .catch(logBackgroundError("deployment failure write"));
   }
 }
 
@@ -266,7 +281,7 @@ export async function recoverInterruptedDeployments(
       now(),
     );
     if (deps.notifier?.notify) {
-      const admins = await adminUserIds(db);
+      const admins = await adminUserIds(db, deployment.orgId);
       await deps.notifier.notify({
         kind: "deployment.failed",
         title: `Deployment paused by hub restart: ${name}`,
@@ -277,6 +292,7 @@ export async function recoverInterruptedDeployments(
         severity: midSiteIds.length > 0 ? "critical" : "warning",
         siteIds: midSiteIds.length > 0 ? midSiteIds : siteIds,
         recipientUserIds: [...new Set([...admins, deployment.requestedById])],
+        orgId: deployment.orgId,
         meta: { deploymentId: deployment.id },
       });
     }
@@ -326,14 +342,7 @@ async function runTarget(
   }
 
   const env = opts.env as SiteEnvironment & { hostKey: string };
-  const target = {
-    host: env.sshHost,
-    port: env.sshPort,
-    user: env.sshUser,
-    wpPath: env.wpPath,
-    credentialRef: env.credentialRef,
-    hostKey: env.hostKey,
-  };
+  const target = sshTargetOf(env);
 
   await db.deploymentTarget.update({
     where: { id: opts.targetId },
@@ -352,7 +361,7 @@ async function runTarget(
   }
 
   try {
-    const days = await readRetentionDays(db, deps.defaultRetentionDays);
+    const days = await readRetentionDays(db, env.orgId, deps.defaultRetentionDays);
     const backup = await db.backup.create({
       data: {
         siteId: opts.siteId,
@@ -383,8 +392,8 @@ async function runTarget(
         await db.backup.update({ where: { id: backup.id }, data: { status: "FAILED" } });
         await append(
           snap.hostKeyMismatch
-            ? "Snapshot refused: host key mismatch."
-            : `Snapshot failed: ${"detail" in snap ? snap.detail : "unknown"}`,
+            ? "Snapshot refused: host key mismatch. Update blocked."
+            : `Update blocked: no restore point could be saved to Google Drive. ${"detail" in snap ? snap.detail : "unknown"}`,
           "FAILED",
         );
         await db.deploymentTarget.update({
@@ -411,7 +420,10 @@ async function runTarget(
       await append(`Snapshot ready (${backup.id}).`);
     } catch (error) {
       await db.backup.update({ where: { id: backup.id }, data: { status: "FAILED" } });
-      await append(`Snapshot error: ${errorMessage(error)}`, "FAILED");
+      await append(
+        `Update blocked: no restore point could be saved to Google Drive. ${errorMessage(error)}`,
+        "FAILED",
+      );
       await db.deploymentTarget.update({
         where: { id: opts.targetId },
         data: { finishedAt: now() },
@@ -427,27 +439,31 @@ async function runTarget(
           where: { id: opts.siteId },
           select: { id: true, name: true, archived: true },
         });
-        const before = await startBeforeVisualCheck(
-          {
-            db,
-            runner,
-            store: deps.visualStore,
-            notifier: deps.notifier,
-            now,
-          },
-          {
-            id: env.id,
-            kind: env.kind,
-            url: env.url,
-            sshHost: env.sshHost,
-            siteId: opts.siteId,
-            site,
-          },
-          {
-            trigger: "deploy",
-            deploymentId: opts.deploymentId,
-            deploymentTargetId: opts.targetId,
-          },
+        const before = await withTimeout(
+          startBeforeVisualCheck(
+            {
+              db,
+              runner,
+              store: deps.visualStore,
+              notifier: deps.notifier,
+              now,
+            },
+            {
+              id: env.id,
+              orgId: env.orgId,
+              kind: env.kind,
+              url: env.url,
+              sshHost: env.sshHost,
+              siteId: opts.siteId,
+              site,
+            },
+            {
+              trigger: "deploy",
+              deploymentId: opts.deploymentId,
+              deploymentTargetId: opts.targetId,
+            },
+          ),
+          VISUAL_STEP_TIMEOUT_MS,
         );
         if (before.skipped) await append("Visual checks off — skipped before capture.");
         else {
@@ -460,6 +476,10 @@ async function runTarget(
     }
 
     await append("Deploying plugin ZIP…", "DEPLOYING");
+    // A timeout or transport error says nothing about what happened on the site: the deploy may
+    // have finished, half finished or not started. Treat it as unknown and let the health check
+    // decide, instead of leaving a possibly broken site without a rollback (A230).
+    let deployUnknown = false;
     try {
       const deployRaw = await runner.run(
         {
@@ -487,16 +507,14 @@ async function runTarget(
       }
       await append(deployed.detail);
     } catch (error) {
-      await append(`Deploy error: ${errorMessage(error)}`, "FAILED");
-      await db.deploymentTarget.update({
-        where: { id: opts.targetId },
-        data: { finishedAt: now() },
-      });
-      return { ok: false };
+      deployUnknown = true;
+      await append(
+        `Deploy error: ${errorMessage(error)}. The site's state is unknown, so it is being checked.`,
+      );
     }
 
     await append("Running health check…", "CHECKING");
-    const settings = await readHealthSettings(db);
+    const settings = await readHealthSettings(db, env.orgId);
     let healthOk = false;
     try {
       const origin = healthFetchOrigin(env.url, env.sshHost);
@@ -532,44 +550,57 @@ async function runTarget(
       healthOk = false;
     }
 
-    if (visualCheckId && deps.visualStore) {
+    /** Best effort and time-limited: screenshots must never keep a broken site waiting (A230). */
+    const captureAfter = async () => {
+      if (!(visualCheckId && deps.visualStore)) return;
       await append("Capturing after screenshots…", "CHECKING");
       try {
         const site = await db.site.findUniqueOrThrow({
           where: { id: opts.siteId },
           select: { id: true, name: true, archived: true },
         });
-        const after = await finishAfterVisualCheck(
-          {
-            db,
-            runner,
-            store: deps.visualStore,
-            notifier: deps.notifier,
-            now,
-          },
-          {
-            id: env.id,
-            kind: env.kind,
-            url: env.url,
-            sshHost: env.sshHost,
-            siteId: opts.siteId,
-            site,
-          },
-          visualCheckId,
+        const after = await withTimeout(
+          finishAfterVisualCheck(
+            { db, runner, store: deps.visualStore, notifier: deps.notifier, now },
+            {
+              id: env.id,
+              orgId: env.orgId,
+              kind: env.kind,
+              url: env.url,
+              sshHost: env.sshHost,
+              siteId: opts.siteId,
+              site,
+            },
+            visualCheckId,
+          ),
+          VISUAL_STEP_TIMEOUT_MS,
         );
         await append(`Visual check: ${after.status} — ${after.detail}`);
       } catch (error) {
         await append(`After screenshots error: ${errorMessage(error)}`);
       }
-    }
+    };
 
-    if (healthOk) {
+    if (healthOk && !deployUnknown) {
+      await captureAfter();
       await append("Healthy. Done.", "DONE");
       await db.deploymentTarget.update({
         where: { id: opts.targetId },
         data: { finishedAt: now() },
       });
       return { ok: true };
+    }
+    if (healthOk && deployUnknown) {
+      // The site works, but nobody knows which version it runs: report a failure, no rollback.
+      await append(
+        "The deploy did not report back, but the site is healthy. Check which plugin version it runs.",
+        "FAILED",
+      );
+      await db.deploymentTarget.update({
+        where: { id: opts.targetId },
+        data: { finishedAt: now() },
+      });
+      return { ok: false };
     }
 
     await append("Unhealthy — rolling back snapshot…", "CHECKING");
@@ -582,7 +613,7 @@ async function runTarget(
           backupId: backup.id,
           plugin: opts.plugin,
           includesDb: opts.includeDb,
-          location: readyBackup.location !== "pending" ? readyBackup.location : undefined,
+          location: readyBackup.location,
         },
         RESTORE_TIMEOUT_MS,
       );
@@ -601,6 +632,8 @@ async function runTarget(
       await append(`Rollback error: ${errorMessage(error)}`, "FAILED");
     }
     const rolledBack = logs.some((line) => line.startsWith("Rolled back:"));
+    // Only now, with the site restored, look at it again.
+    await captureAfter();
     await db.deploymentTarget.update({
       where: { id: opts.targetId },
       data: { finishedAt: now() },
@@ -624,6 +657,8 @@ async function emitDeploy(
     severity: "info" | "warning" | "critical";
     deploymentId: string;
     requestedById: string;
+    /** The deployment's company: only its Admins are told (A199). */
+    orgId: string;
     siteIds: string[];
   },
 ): Promise<void> {
@@ -645,9 +680,10 @@ async function emitDeploy(
     deps.now(),
   );
   if (!deps.notifier?.notify) return;
-  const admins = await adminUserIds(deps.db);
+  const admins = await adminUserIds(deps.db, input.orgId);
   await deps.notifier.notify({
     kind: input.kind,
+    orgId: input.orgId,
     title: input.title,
     body: input.body,
     severity: input.severity,
@@ -657,6 +693,18 @@ async function emitDeploy(
   });
 }
 
+/** Longest the deploy waits for a screenshot step before carrying on without it. */
+const VISUAL_STEP_TIMEOUT_MS = 4 * 60_000;
+
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("The screenshot step took too long")), ms);
+    timer.unref();
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof RunnerUnavailableError) return "Runner did not answer in time";
   if (error instanceof RunnerJobFailedError) return error.message.slice(0, 300);
@@ -664,22 +712,6 @@ function errorMessage(error: unknown): string {
   return "Unknown error";
 }
 
-async function claim(db: Db, environmentId: string, now: () => Date): Promise<string | null> {
-  const token = randomUUID();
-  const at = now();
-  try {
-    await db.siteEnvironmentLock.create({ data: { environmentId, token, lockedAt: at } });
-    return token;
-  } catch (error) {
-    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002"))
-      throw error;
-  }
-  const taken = await db.siteEnvironmentLock.updateMany({
-    where: { environmentId, lockedAt: { lt: new Date(at.getTime() - SITE_JOB_STALE_MS) } },
-    data: { token, lockedAt: at },
-  });
-  return taken.count === 1 ? token : null;
-}
+const claim = claimEnvLock;
 
-const release = (db: Db, environmentId: string, token: string) =>
-  db.siteEnvironmentLock.deleteMany({ where: { environmentId, token } });
+const release = releaseEnvLock;

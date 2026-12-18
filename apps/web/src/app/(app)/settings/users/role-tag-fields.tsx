@@ -11,16 +11,22 @@ export function RoleTagFields({
   defaultRole,
   defaultViewTag,
   includeSuperAdmin = false,
+  includeAdmin = true,
+  inline = false,
 }: {
   idPrefix: string;
   defaultRole: string;
   defaultViewTag?: string | null;
   includeSuperAdmin?: boolean;
+  /** Only a Super Admin or Owner may make someone an Admin (A229). */
+  includeAdmin?: boolean;
+  /** Render the fields as cells of the parent grid (e.g. one row with email and name). */
+  inline?: boolean;
 }) {
   const [role, setRole] = useState(defaultRole);
   const needsTag = role === "CLIENT_VIEWER";
   return (
-    <div className="grid gap-3 sm:grid-cols-2">
+    <div className={inline ? "contents" : "grid gap-3"}>
       <div className="grid gap-1.5">
         <Label htmlFor={`${idPrefix}-role`}>Role</Label>
         <Select
@@ -29,7 +35,7 @@ export function RoleTagFields({
           value={role}
           onChange={(e) => setRole(e.target.value)}
         >
-          <RoleOptions includeSuperAdmin={includeSuperAdmin} />
+          <RoleOptions includeSuperAdmin={includeSuperAdmin} includeAdmin={includeAdmin} />
         </Select>
       </div>
       {needsTag && (

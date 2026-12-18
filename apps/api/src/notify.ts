@@ -1,6 +1,6 @@
 import { observeAlerts, type ObserveInput } from "./alerts/followup";
 import type { Db } from "./db";
-import type { Mailer, SlackPoster } from "./notifications/channels";
+import type { JiraTasks, Mailer } from "./notifications/channels";
 import { adminUserIds, notify, type NotifyInput } from "./notifications/dispatch";
 
 export interface SecurityAlertEvent {
@@ -29,20 +29,20 @@ export interface SecurityNotifier {
 
 /**
  * Alerts are stored as SecurityAlert rows (raiseAlert) then delivered here: in-app
- * Notification rows + optional email/Slack (Build Order step 11, A26 / A85).
+ * Notification rows + optional email/Jira task (Build Order step 11, A26 / A85).
  */
 export function createHubNotifier(deps: {
   db: Db;
   now: () => Date;
   mailer: Mailer | null;
-  slack: SlackPoster | null;
+  jira: JiraTasks | null;
   publicUrl: string;
 }): SecurityNotifier {
   const channels = {
     db: deps.db,
     now: deps.now,
     mailer: deps.mailer,
-    slack: deps.slack,
+    jira: deps.jira,
     publicUrl: deps.publicUrl,
   };
 
@@ -65,7 +65,7 @@ export function createHubNotifier(deps: {
       );
       const subject = await deps.db.user.findUnique({
         where: { id: event.userId },
-        select: { email: true },
+        select: { email: true, orgId: true },
       });
       const who = subject?.email ?? "a user";
       const severity =
@@ -84,9 +84,11 @@ export function createHubNotifier(deps: {
         title: titles[event.kind],
         body: `${who} · IP ${event.ip || "unknown"}`,
         severity,
-        recipientUserIds: await adminUserIds(deps.db),
+        // The subject's company hears about it (platform org when the user is unknown, A199).
+        recipientUserIds: await adminUserIds(deps.db, subject?.orgId),
         meta: { subjectUserId: event.userId, ip: event.ip },
         scope: event.userId,
+        ...(subject ? { orgId: subject.orgId } : {}),
       });
     },
   };

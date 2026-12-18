@@ -28,7 +28,9 @@ import {
 import { emailsOf } from "../malware/service";
 import { RunnerJobFailedError, RunnerUnavailableError } from "../runner/client";
 import { runHealth } from "../snapshots/bulk-update-run";
+import { type AccessUser, siteWhereForUser } from "../sites/access";
 import { type BackupDeps, backupSlug, readDriveRecord } from "./service";
+import { sshTargetOf } from "../sites/ssh-target";
 
 /** Safety copy + streaming the backup back + the database import, on a slow host. */
 const RESTORE_JOB_TIMEOUT_MS = 10 * 60 * 60_000;
@@ -133,15 +135,16 @@ export function restoreApprovalDeps(deps: BackupDeps): ApprovalsDeps {
 export async function requestRestore(
   deps: BackupDeps,
   input: StartRestoreRequest,
-  user: { id: string; role: RoleName },
+  user: { id: string; role: RoleName } & AccessUser,
   ip: string | null,
 ): Promise<
   | { ok: true; restoreId: string; selfApproved: boolean }
   | { ok: false; error: RestoreRequestError | "already_pending" }
 > {
   const { db, now } = deps;
-  const source = await db.fullBackup.findUnique({
-    where: { id: input.backupId },
+  // Only a backup of a site in the caller's scope; the target is the same site (A199).
+  const source = await db.fullBackup.findFirst({
+    where: { id: input.backupId, environment: { site: siteWhereForUser(user) } },
     include: { environment: { include: { site: true } } },
   });
   if (!source) return { ok: false, error: "not_found" };
@@ -282,11 +285,12 @@ export async function reconcileRestores(db: Db, at: Date): Promise<void> {
 export async function cancelRestore(
   deps: BackupDeps,
   restoreId: string,
+  scope: Prisma.SiteWhereInput,
   actor: { userId: string; ip: string | null },
 ): Promise<{ ok: true } | { ok: false; error: "not_found" | "restore_started" }> {
   const { db, now } = deps;
-  const row = await db.fullRestore.findUnique({
-    where: { id: restoreId },
+  const row = await db.fullRestore.findFirst({
+    where: { id: restoreId, environment: { site: scope } },
     include: { environment: { select: { siteId: true, kind: true } } },
   });
   if (!row) return { ok: false, error: "not_found" };
@@ -554,14 +558,7 @@ async function runRestore(
     raw = await deps.runner.run(
       {
         type: "site.backup.restore",
-        target: {
-          host: env.sshHost,
-          port: env.sshPort,
-          user: env.sshUser,
-          wpPath: env.wpPath,
-          credentialRef: env.credentialRef,
-          hostKey: env.hostKey,
-        },
+        target: sshTargetOf(env),
         restoreId: row.id,
         driveFileId: row.source.driveFileId ?? "",
         sourceBackupId: row.source.id,

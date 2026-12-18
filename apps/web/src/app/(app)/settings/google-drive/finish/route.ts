@@ -36,7 +36,9 @@ export async function GET(req: Request) {
   }
   const res = await apiSend(
     "POST",
-    "/full-backups/drive/authorize/finish",
+    session.session.org.isPlatform
+      ? "/full-backups/drive/authorize/finish"
+      : "/company-drive/authorize/finish",
     { state: state.data, code: code.data },
     DriveAuthFinish,
     await apiAuth(),

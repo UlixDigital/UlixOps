@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   canDecideApproval,
   can,
+  canWith,
   PERMISSIONS,
+  restrictablePermissions,
   type Permission,
   type RoleName,
   siteActionPermission,
@@ -16,6 +18,7 @@ const EXPECTED: Record<Permission, RoleName[]> = {
   "deployments.view": ["SUPER_ADMIN", "ADMIN", "DEVELOPER", "VIEWER"],
   "notifications.view": ["SUPER_ADMIN", "ADMIN", "DEVELOPER", "VIEWER"],
   "plugins.upload": ["SUPER_ADMIN", "ADMIN", "DEVELOPER"],
+  "plugins.delete": ["SUPER_ADMIN"],
   "deploy.staging": ["SUPER_ADMIN", "ADMIN", "DEVELOPER"],
   "deploy.single": ["SUPER_ADMIN", "ADMIN", "DEVELOPER"],
   "deploy.bulk.request": ["SUPER_ADMIN", "ADMIN", "DEVELOPER"],
@@ -28,12 +31,37 @@ const EXPECTED: Record<Permission, RoleName[]> = {
   "vulns.sync": ["SUPER_ADMIN", "ADMIN"],
   "backups.restore": ["SUPER_ADMIN", "ADMIN"],
   "dns.manage": ["SUPER_ADMIN", "ADMIN"],
+  "snapshots.delete": ["SUPER_ADMIN"],
   "approvals.self": ["SUPER_ADMIN"],
   "alerts.track": ["SUPER_ADMIN"],
+  "platform.manage": ["SUPER_ADMIN"],
+  "access.control": ["SUPER_ADMIN"],
+  "billing.manage": [],
   "approvals.decide": ["SUPER_ADMIN", "ADMIN"],
   "audit.view": ["SUPER_ADMIN", "ADMIN"],
 };
 const ROLES: RoleName[] = ["SUPER_ADMIN", "ADMIN", "DEVELOPER", "VIEWER", "CLIENT_VIEWER"];
+
+describe("access controller", () => {
+  it("only lets owners block what an Admin or Developer role has, never the basics", () => {
+    const adminBlockable = restrictablePermissions("ADMIN");
+    expect(adminBlockable).toContain("dns.manage");
+    expect(adminBlockable).not.toContain("sites.view");
+    expect(adminBlockable).not.toContain("dashboard.view");
+    expect(adminBlockable).not.toContain("access.control");
+    expect(restrictablePermissions("DEVELOPER")).not.toContain("dns.manage");
+    for (const role of ["SUPER_ADMIN", "OWNER", "VIEWER", "CLIENT_VIEWER"] as const)
+      expect(restrictablePermissions(role)).toEqual([]);
+  });
+
+  it("only ever subtracts: blocking removes a permission, never adds one", () => {
+    expect(canWith("ADMIN", [], "dns.manage")).toBe(true);
+    expect(canWith("ADMIN", ["dns.manage"], "dns.manage")).toBe(false);
+    expect(canWith("ADMIN", ["dns.manage"], "sites.manage")).toBe(true);
+    expect(canWith("DEVELOPER", [], "dns.manage")).toBe(false);
+    expect(canWith("DEVELOPER", undefined, "sites.refresh")).toBe(true);
+  });
+});
 
 describe("role permissions", () => {
   it("covers every permission in the expectation table", () => {

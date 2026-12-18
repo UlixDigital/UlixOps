@@ -8,15 +8,17 @@ import {
   type VulnFeedStatus,
   WORDFENCE_KEY_REF,
 } from "@ulixops/shared";
-import { Router } from "express";
+import { type NextFunction, type Request, type Response, Router } from "express";
 import { audit } from "../audit";
 import { POLICY } from "../auth/policy";
 import type { Db } from "../db";
 import { readHealthSettings, writeHealthSettings } from "../health/settings";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
+import { allowlistChanged } from "../http/ip-guard";
 import { readNotificationPrefs } from "../notifications/prefs";
 import { readRetentionDays, writeRetentionDays } from "../snapshots/retention";
 import { readDriveRecord } from "../full-backups/service";
+import { collectServerHealth, realHostReader } from "../server-health/collect";
 import { readFeedStatus } from "../vulnerabilities/service";
 
 const ALLOWLIST_KEY = "ip_allowlist";
@@ -28,8 +30,10 @@ export interface SettingsDeps {
   /** ALLOWED_IPS from the server environment (always allowed). */
   envAllowedIps: string[];
   /** Which integrations have credentials configured (names only, never values). */
-  configured: Record<string, boolean>;
+  configured: () => Promise<Record<string, boolean>>;
   defaultRetentionDays: number;
+  /** Answers when Redis does; used by the Server health page (A217). */
+  redisPing?: () => Promise<unknown>;
 }
 
 export async function readAllowlist(db: Db): Promise<IpAllowlistSetting> {
@@ -61,6 +65,7 @@ function integrations(
   configured: Record<string, boolean>,
   feed: VulnFeedStatus,
   drive: { email: string | null } | null,
+  dnsZones: number,
 ): SettingsView["integrations"] {
   const status = (key: string) => (configured[key] ? "configured" : "not_configured");
   return [
@@ -74,19 +79,19 @@ function integrations(
       key: "wpengine",
       name: "WP Engine API",
       status: status("wpengine"),
-      note: "Full backups before major updates",
+      note: "Add the API user and password under Settings → Credentials",
     },
     {
       key: "smtp",
       name: "Email (SMTP)",
       status: status("smtp"),
-      note: "SMTP_URL on the server; event toggles below",
+      note: "Add the mail server under Settings → Credentials; event toggles below",
     },
     {
-      key: "slack",
-      name: "Slack",
-      status: status("slack"),
-      note: "SLACK_WEBHOOK_URL on the server; event toggles below",
+      key: "jira",
+      name: "Jira",
+      status: status("jira"),
+      note: "Add the Jira site and token under Settings → Credentials; event toggles below",
     },
     wordfenceIntegration(feed),
     drive
@@ -105,8 +110,11 @@ function integrations(
     {
       key: "cloudflare",
       name: "Cloudflare DNS",
-      status: "planned",
-      note: "DNS management, Phase 3",
+      status: dnsZones > 0 ? "configured" : "not_configured",
+      note:
+        dnsZones > 0
+          ? `${dnsZones} domains synced from Cloudflare`
+          : "No domains synced yet: add the Cloudflare token under Credentials, then DNS → Refresh",
     },
   ];
 }
@@ -115,11 +123,37 @@ export function settingsRouter(deps: SettingsDeps): Router {
   const { db, now } = deps;
   const router = Router();
   router.use(authorize("settings.manage", deps));
+  // Retention, health checks and notification toggles are each company's own (A199). The IP
+  // allowlist and the integrations are hub-wide: only Ulix Digital sees or changes them.
+  const platformOnly = (req: Request, res: Response, next: NextFunction) => {
+    if (sessionOf(req).org.isPlatform) {
+      next();
+      return;
+    }
+    res.status(404).json({ error: "not_found" });
+  };
+
+  // Live vital signs of the hub host and which cloud it runs on (A217). Ulix only, read-only.
+  router.get("/server-health", platformOnly, async (_req, res) => {
+    const view = await collectServerHealth(
+      realHostReader,
+      {
+        database: async () => {
+          await db.$queryRaw`SELECT 1`;
+        },
+        redis: deps.redisPing ? async () => void (await deps.redisPing?.()) : undefined,
+      },
+      now(),
+    );
+    res.set("cache-control", "no-store").json(view);
+  });
 
   router.get("/", async (req, res) => {
+    const { user, org } = sessionOf(req);
     const view: SettingsView = {
-      ipAllowlist: await readAllowlist(db),
-      envAllowedIps: deps.envAllowedIps,
+      platform: org.isPlatform,
+      ipAllowlist: org.isPlatform ? await readAllowlist(db) : EMPTY_ALLOWLIST,
+      envAllowedIps: org.isPlatform ? deps.envAllowedIps : [],
       currentIp: clientIpOf(req),
       policy: {
         idleMinutes: POLICY.idleMs / 60_000,
@@ -127,14 +161,16 @@ export function settingsRouter(deps: SettingsDeps): Router {
         lockAfterFailures: POLICY.lockAfterFailures,
         lockMinutes: POLICY.lockWindowSec / 60,
       },
-      snapshotRetentionDays: await readRetentionDays(db, deps.defaultRetentionDays),
-      healthCheck: await readHealthSettings(db),
-      notificationPrefs: await readNotificationPrefs(db),
+      snapshotRetentionDays: await readRetentionDays(db, user.orgId, deps.defaultRetentionDays),
+      healthCheck: await readHealthSettings(db, user.orgId),
+      notificationPrefs: await readNotificationPrefs(db, user.orgId),
+      // Companies share only the hub's email sender; the rest are Ulix Digital's own accounts.
       integrations: integrations(
-        deps.configured,
+        await deps.configured(),
         await readFeedStatus(db),
         await readDriveRecord(db),
-      ),
+        await db.dnsZone.count({ where: { removedAt: null } }),
+      ).filter((item) => org.isPlatform || item.key === "smtp"),
     };
     res.json(view);
   });
@@ -145,9 +181,9 @@ export function settingsRouter(deps: SettingsDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const before = await readHealthSettings(db);
     const { user } = sessionOf(req);
-    const after = await writeHealthSettings(db, body.data, user.id);
+    const before = await readHealthSettings(db, user.orgId);
+    const after = await writeHealthSettings(db, user.orgId, body.data, user.id);
     await audit(
       db,
       {
@@ -168,9 +204,9 @@ export function settingsRouter(deps: SettingsDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    const before = await readRetentionDays(db, deps.defaultRetentionDays);
     const { user } = sessionOf(req);
-    const after = await writeRetentionDays(db, body.data.days, user.id);
+    const before = await readRetentionDays(db, user.orgId, deps.defaultRetentionDays);
+    const after = await writeRetentionDays(db, user.orgId, body.data.days, user.id);
     await audit(
       db,
       {
@@ -185,7 +221,7 @@ export function settingsRouter(deps: SettingsDeps): Router {
     res.json({ days: after });
   });
 
-  router.put("/ip-allowlist", async (req, res) => {
+  router.put("/ip-allowlist", platformOnly, async (req, res) => {
     const body = IpAllowlistSetting.safeParse(req.body);
     if (!body.success) {
       res.status(400).json({ error: "bad_request" });
@@ -222,6 +258,7 @@ export function settingsRouter(deps: SettingsDeps): Router {
       create: { key: ALLOWLIST_KEY, value: next, updatedById: user.id },
       update: { value: next, updatedById: user.id },
     });
+    allowlistChanged();
     await audit(
       db,
       {
@@ -236,16 +273,5 @@ export function settingsRouter(deps: SettingsDeps): Router {
     res.json(next);
   });
 
-  return router;
-}
-
-/** For the web proxy only, on the internal network: what to enforce on every request. */
-export function internalRouter(deps: { db: Db }): Router {
-  const router = Router();
-  router.get("/ip-allowlist", async (_req, res) => {
-    const allowlist = await readAllowlist(deps.db);
-    res.set("Cache-Control", "no-store");
-    res.json({ enabled: allowlist.enabled, cidrs: allowlist.entries.map((e) => e.cidr) });
-  });
   return router;
 }

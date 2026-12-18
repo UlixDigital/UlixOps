@@ -10,10 +10,11 @@ import type {
 import { raiseAlert } from "../alerts";
 import { audit } from "../audit";
 import type { Db } from "../db";
-import type { ChallengeKind, User } from "../generated/prisma/client";
+import type { ChallengeKind, Prisma, User } from "../generated/prisma/client";
 import type { SecurityAlertEvent, SecurityNotifier } from "../notify";
 import type { LoginGuard } from "./limits";
 import { hashPassword, isAcceptablePassword, verifyPassword } from "./password";
+import { graceEndsAt, isReadOnly } from "../orgs/status";
 import { POLICY } from "./policy";
 import { decryptSecret, encryptSecret, newToken, tokenHash } from "./tokens";
 import { generateTotpSecret, otpauthUri, verifyTotp } from "./totp";
@@ -46,6 +47,11 @@ export interface AuthDeps {
   dummyPasswordHash: string;
   /** WebAuthn relying party: the hub's own hostname and origin (from PUBLIC_URL). */
   webauthn: { rpID: string; rpName: string; origin: string };
+  /**
+   * DEV_SKIP_2FA (A197): a correct password starts a session directly. env.ts refuses it outside
+   * NODE_ENV=development on localhost, so production always asks for the second factor.
+   */
+  skipTwoFactor?: boolean;
 }
 
 export function normalizeEmail(email: string): string {
@@ -58,9 +64,10 @@ export async function issueSetupToken(
   userId: string,
   sessionSecret: string,
   now: Date,
+  ttlMs: number = POLICY.setupTokenMs,
 ): Promise<{ token: string; expiresAt: Date }> {
   const token = newToken();
-  const expiresAt = new Date(now.getTime() + POLICY.setupTokenMs);
+  const expiresAt = new Date(now.getTime() + ttlMs);
   await db.setupToken.create({
     data: { tokenHash: tokenHash(token, sessionSecret), userId, expiresAt, createdAt: now },
   });
@@ -76,7 +83,7 @@ export class AuthService {
     rawEmail: string,
     password: string,
     ctx: AuthContext,
-  ): Promise<Result<ChallengeResponse>> {
+  ): Promise<Result<ChallengeResponse | SessionResponse>> {
     const { db, guard } = this.deps;
     const email = normalizeEmail(rawEmail);
     if (!(await guard.allow(ctx.ip, email))) {
@@ -91,6 +98,17 @@ export class AuthService {
     if (!user || !user.active || !user.passwordHash || !passwordOk) {
       await this.failedAttempt(email, user, ctx, "auth.login");
       return fail("invalid_credentials");
+    }
+    // Only users who already have 2FA on live: sessions still require twoFactorEnabled.
+    if (this.deps.skipTwoFactor && user.twoFactorEnabled) {
+      await this.audit({
+        userId: user.id,
+        action: "auth.login.2fa_skipped",
+        result: "success",
+        ip: ctx.ip,
+        meta: { reason: "DEV_SKIP_2FA (local development)" },
+      });
+      return ok(await this.startSession(user, ctx));
     }
     return ok(await this.createChallenge(user, user.twoFactorEnabled ? "TOTP" : "ENROLL"));
   }
@@ -117,9 +135,45 @@ export class AuthService {
 
   // ---- First-time setup -----------------------------------------------------------------
 
-  async inspectSetup(setupToken: string): Promise<Result<{ email: string }>> {
+  async inspectSetup(
+    setupToken: string,
+  ): Promise<Result<{ email: string; company: { name: string } | null }>> {
     const token = await this.findSetupToken(setupToken);
-    return token ? ok({ email: token.user.email }) : fail("setup_invalid");
+    if (!token) return fail("setup_invalid");
+    const company = await this.companyInviteOf(token.user);
+    return ok({ email: token.user.email, company: company ? { name: company.name } : null });
+  }
+
+  /**
+   * A company invite (A202) is the setup link of a not-yet-registered Owner of an unregistered
+   * company. Anything else (a normal invite or a password reset) is not.
+   */
+  private async companyInviteOf(user: User) {
+    if (user.role !== "OWNER" || user.passwordHash) return null;
+    const org = await this.deps.db.organization.findUnique({ where: { id: user.orgId } });
+    return org && !org.isPlatform && org.status === "INCOMPLETE" ? org : null;
+  }
+
+  /** The invited Owner registers the company: its name, their name, a password; 2FA next. */
+  async registerCompany(
+    input: { setupToken: string; companyName: string; name: string; password: string },
+    ctx: AuthContext,
+  ): Promise<Result<ChallengeResponse>> {
+    const token = await this.findSetupToken(input.setupToken);
+    if (!token) return fail("setup_invalid");
+    const company = await this.companyInviteOf(token.user);
+    if (!company) return fail("setup_invalid");
+    return this.usePasswordLink(token, input.password, ctx, {
+      action: "company.register",
+      meta: { orgId: company.id, companyName: input.companyName },
+      apply: async (tx) => {
+        await tx.organization.update({
+          where: { id: company.id },
+          data: { name: input.companyName },
+        });
+        await tx.user.update({ where: { id: token.userId }, data: { name: input.name } });
+      },
+    });
   }
 
   async setPassword(
@@ -127,9 +181,22 @@ export class AuthService {
     password: string,
     ctx: AuthContext,
   ): Promise<Result<ChallengeResponse>> {
-    const { db } = this.deps;
     const token = await this.findSetupToken(setupToken);
     if (!token) return fail("setup_invalid");
+    return this.usePasswordLink(token, password, ctx, { action: "auth.setup.password" });
+  }
+
+  private async usePasswordLink(
+    token: NonNullable<Awaited<ReturnType<AuthService["findSetupToken"]>>>,
+    password: string,
+    ctx: AuthContext,
+    opts: {
+      action: string;
+      meta?: Record<string, string>;
+      apply?: (tx: Prisma.TransactionClient) => Promise<void>;
+    },
+  ): Promise<Result<ChallengeResponse>> {
+    const { db } = this.deps;
     if (!isAcceptablePassword(password, token.user.email)) return fail("weak_password");
 
     const passwordHash = await hashPassword(password);
@@ -140,6 +207,7 @@ export class AuthService {
       });
       if (claimed.count !== 1) return false;
       await tx.user.update({ where: { id: token.userId }, data: { passwordHash } });
+      await opts.apply?.(tx);
       // A new password ends every existing session (matters for password-reset links).
       await tx.session.updateMany({
         where: { userId: token.userId, revokedAt: null },
@@ -151,9 +219,10 @@ export class AuthService {
 
     await this.audit({
       userId: token.userId,
-      action: "auth.setup.password",
+      action: opts.action,
       result: "success",
       ip: ctx.ip,
+      ...(opts.meta ? { meta: opts.meta } : {}),
     });
     const user = await db.user.findUniqueOrThrow({ where: { id: token.userId } });
     return ok(await this.createChallenge(user, user.twoFactorEnabled ? "TOTP" : "ENROLL"));
@@ -217,7 +286,7 @@ export class AuthService {
     const now = this.deps.now();
     const session = await db.session.findUnique({
       where: { tokenHash: this.hash(sessionToken) },
-      include: { user: true },
+      include: { user: { include: { org: true } } },
     });
     if (!session || session.revokedAt || !session.user.active || !session.user.twoFactorEnabled) {
       return fail("session_invalid");
@@ -240,9 +309,18 @@ export class AuthService {
       lastSeen = now;
     }
     const idleExpiresAt = Math.min(lastSeen.getTime() + POLICY.idleMs, session.expiresAt.getTime());
-    const { id, email, name, role, viewTag } = session.user;
+    const { id, email, name, role, viewTag, orgId, org, blockedPermissions, avatarVersion } =
+      session.user;
     return ok({
-      user: { id, email, name, role, viewTag },
+      user: { id, email, name, role, viewTag, orgId, blockedPermissions, avatarVersion },
+      org: {
+        id: org.id,
+        name: org.name,
+        isPlatform: org.isPlatform,
+        status: org.status,
+        readOnly: isReadOnly(org, this.deps.now()),
+        graceEndsAt: graceEndsAt(org)?.toISOString() ?? null,
+      },
       sessionId: session.id,
       expiresAt: session.expiresAt.toISOString(),
       idleExpiresAt: new Date(idleExpiresAt).toISOString(),

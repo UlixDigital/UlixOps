@@ -6,6 +6,8 @@ import {
   UpdateUserRequest,
   ADMIN_ROLES,
   isAdminRole,
+  restrictablePermissions,
+  UserAccessRequest,
 } from "@ulixops/shared";
 import { type Request, type Response, Router } from "express";
 import { raiseAlert } from "../alerts";
@@ -13,7 +15,7 @@ import { audit } from "../audit";
 import { issueSetupToken } from "../auth/service";
 import type { Db } from "../db";
 import type { Prisma, User } from "../generated/prisma/client";
-import { authorize, clientIpOf, sessionOf } from "../http/guard";
+import { authorize, clientIpOf, permitted, sessionOf } from "../http/guard";
 import type { SecurityNotifier } from "../notify";
 import { liveSessions, revokeSessions, toSessionSummary, toUserSummary } from "./sessions";
 
@@ -24,6 +26,14 @@ export interface UsersDeps {
   sessionSecret: string;
   publicUrl: string;
 }
+
+/**
+ * Only a Super Admin or a company Owner may create, promote or take over an Admin (A229). A
+ * regular Admin who could invite another Admin would get the setup link and enrol their own
+ * authenticator: one person holding two Admin accounts, which defeats the second-Admin approval
+ * rule. Super Admins and Owners approve their own requests anyway (A134), so nothing is lost.
+ */
+const canManageAdmins = (role: string) => role === "SUPER_ADMIN" || role === "OWNER";
 
 export function usersRouter(deps: UsersDeps): Router {
   const { db, now } = deps;
@@ -71,14 +81,41 @@ export function usersRouter(deps: UsersDeps): Router {
   };
   async function target(req: Request, res: Response): Promise<User | null> {
     const id = RecordId.safeParse(req.params.id);
-    const user = id.success ? await db.user.findUnique({ where: { id: id.data } }) : null;
+    // A user of another company looks exactly like one that does not exist (A199).
+    const user = id.success
+      ? await db.user.findFirst({ where: { id: id.data, orgId: sessionOf(req).user.orgId } })
+      : null;
     if (!user) fail(res, 404, "not_found");
     return user;
   }
-  /** A user to change. Only a Super Admin may change a Super Admin (A134). */
+  /**
+   * A user to change. Only a Super Admin may change a Super Admin (A134), and nobody changes a
+   * company's Owner here: the Owner is set when the company registers (A199).
+   */
   async function targetToChange(req: Request, res: Response): Promise<User | null> {
     const user = await target(req, res);
-    if (user?.role === "SUPER_ADMIN" && sessionOf(req).user.role !== "SUPER_ADMIN") {
+    if (
+      user?.role === "OWNER" ||
+      (user?.role === "SUPER_ADMIN" && sessionOf(req).user.role !== "SUPER_ADMIN")
+    ) {
+      fail(res, 403, "forbidden");
+      return null;
+    }
+    return user;
+  }
+  /**
+   * For actions that hand the caller a way into someone else's account (a 2FA reset, a setup or
+   * password-reset link): an Admin's account can only be handled by a Super Admin or an Owner, so
+   * one Admin cannot take over a peer (A229).
+   */
+  async function targetToTakeOver(req: Request, res: Response): Promise<User | null> {
+    const user = await targetToChange(req, res);
+    if (
+      user &&
+      user.id !== sessionOf(req).user.id && // acting on yourself is refused by its own check
+      isAdminRole(user.role) &&
+      !canManageAdmins(sessionOf(req).user.role)
+    ) {
       fail(res, 403, "forbidden");
       return null;
     }
@@ -88,8 +125,11 @@ export function usersRouter(deps: UsersDeps): Router {
     return db.session.count({ where: { userId, ...liveSessions(now()) } });
   }
 
-  router.get("/", async (_req, res) => {
-    const users = await db.user.findMany({ orderBy: { createdAt: "asc" } });
+  router.get("/", async (req, res) => {
+    const users = await db.user.findMany({
+      where: { orgId: sessionOf(req).user.orgId },
+      orderBy: { createdAt: "asc" },
+    });
     const counts = await db.session.groupBy({
       by: ["userId"],
       where: liveSessions(now()),
@@ -105,6 +145,10 @@ export function usersRouter(deps: UsersDeps): Router {
       fail(res, 400, "bad_request");
       return;
     }
+    if (body.data.role === "ADMIN" && !canManageAdmins(sessionOf(req).user.role)) {
+      fail(res, 403, "forbidden");
+      return;
+    }
     if (await db.user.findUnique({ where: { email: body.data.email } })) {
       {
         fail(res, 409, "email_taken");
@@ -113,6 +157,7 @@ export function usersRouter(deps: UsersDeps): Router {
     }
     const user = await db.user.create({
       data: {
+        orgId: sessionOf(req).user.orgId,
         email: body.data.email,
         name: body.data.name || null,
         role: body.data.role,
@@ -157,9 +202,7 @@ export function usersRouter(deps: UsersDeps): Router {
     const nextRole = role ?? user.role;
     // Client Viewer always stores exactly one tag; every other role clears it (A178).
     const nextViewTag =
-      nextRole === "CLIENT_VIEWER"
-        ? (viewTag !== undefined ? viewTag : user.viewTag)
-        : null;
+      nextRole === "CLIENT_VIEWER" ? (viewTag !== undefined ? viewTag : user.viewTag) : null;
     if (nextRole === "CLIENT_VIEWER" && !nextViewTag) {
       fail(res, 400, "bad_request");
       return;
@@ -169,6 +212,12 @@ export function usersRouter(deps: UsersDeps): Router {
     // Admins cannot lock themselves out; another Admin has to do it.
     if (user.id === actor.id && (roleChanges || activeChanges)) {
       fail(res, 409, "cannot_change_self");
+      return;
+    }
+
+    // Making someone an Admin is for Super Admins and Owners (A229).
+    if (roleChanges && role === "ADMIN" && !canManageAdmins(actor.role)) {
+      fail(res, 403, "forbidden");
       return;
     }
 
@@ -198,7 +247,12 @@ export function usersRouter(deps: UsersDeps): Router {
       ((roleChanges && !isAdminRole(role)) || active === false);
     if (losesAdmin) {
       const otherAdmins = await db.user.count({
-        where: { role: { in: [...ADMIN_ROLES] }, active: true, id: { not: user.id } },
+        where: {
+          orgId: user.orgId,
+          role: { in: [...ADMIN_ROLES] },
+          active: true,
+          id: { not: user.id },
+        },
       });
       if (otherAdmins === 0) {
         fail(res, 409, "last_admin");
@@ -241,13 +295,48 @@ export function usersRouter(deps: UsersDeps): Router {
         severity: grant ? "critical" : "info",
         meta: { subjectUserId: user.id, via: "ui" },
         scope: user.id,
+        orgId: user.orgId,
       });
     }
     res.json({ user: toUserSummary(updated, await sessionCount(user.id)) });
   });
 
-  router.post("/:id/reset-2fa", async (req, res) => {
+  /**
+   * Access controller: a Super Admin (or the company's Owner) blocks single permissions for an
+   * Admin or Developer. It only subtracts from the role, never adds, and takes effect on the
+   * person's next request (the session reads it every time). Always audited.
+   */
+  router.put("/:id/access", async (req, res) => {
+    if (!(await permitted(req, res, "access.control", deps))) return;
+    const body = UserAccessRequest.safeParse(req.body);
+    if (!body.success) {
+      fail(res, 400, "bad_request");
+      return;
+    }
     const user = await targetToChange(req, res);
+    if (!user) return;
+    if (user.id === sessionOf(req).user.id) {
+      fail(res, 409, "cannot_change_self");
+      return;
+    }
+    const allowed = new Set(restrictablePermissions(user.role));
+    // Only permissions this role has and may lose; anything else is a mistake, not a block.
+    if (allowed.size === 0 || body.data.blocked.some((p) => !allowed.has(p))) {
+      fail(res, 400, "bad_request");
+      return;
+    }
+    const before = user.blockedPermissions;
+    const next = [...body.data.blocked].sort();
+    await db.user.update({ where: { id: user.id }, data: { blockedPermissions: next } });
+    await record(req, "user.access.change", user.id, {
+      blockedBefore: before,
+      blockedAfter: next,
+    });
+    res.json({ ok: true, blocked: next });
+  });
+
+  router.post("/:id/reset-2fa", async (req, res) => {
+    const user = await targetToTakeOver(req, res);
     if (!user) return;
     if (user.id === sessionOf(req).user.id) {
       fail(res, 409, "cannot_change_self");
@@ -272,7 +361,7 @@ export function usersRouter(deps: UsersDeps): Router {
   // Before first setup: a new invite link. After: a password reset link. Using a reset link
   // ends every session, and the account's 2FA is still required (agent decision A39).
   router.post("/:id/setup-link", async (req, res) => {
-    const user = await targetToChange(req, res);
+    const user = await targetToTakeOver(req, res);
     if (!user) return;
     if (user.id === sessionOf(req).user.id) {
       fail(res, 409, "cannot_change_self");

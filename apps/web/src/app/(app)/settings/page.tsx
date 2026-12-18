@@ -1,6 +1,7 @@
 import { CredentialList, SettingsView } from "@ulixops/shared";
 import type { Metadata } from "next";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { CollapsibleCard } from "@/components/ui/collapsible-card";
 import { Notice } from "@/components/ui/notice";
 import { apiGet } from "@/lib/api";
 import { apiAuth } from "@/lib/auth";
@@ -76,71 +77,68 @@ export default async function GeneralSettingsPage() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Sign-in policy</CardTitle>
-          <CardDescription>Fixed by the security requirements (spec section 5).</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <dl className="grid grid-cols-[1fr_auto] gap-2 text-sm">
-            <dt className="text-muted-foreground">Idle timeout</dt>
-            <dd>{policy.idleMinutes} minutes</dd>
-            <dt className="text-muted-foreground">Maximum session</dt>
-            <dd>{policy.absoluteHours} hours</dd>
-            <dt className="text-muted-foreground">Lockout</dt>
-            <dd>
-              after {policy.lockAfterFailures} failures, for {policy.lockMinutes} minutes
-            </dd>
-            <dt className="text-muted-foreground">Two-factor authentication</dt>
-            <dd>Required for everyone</dd>
-          </dl>
-        </CardContent>
-      </Card>
+      <div className="grid grid-rows-[auto_1fr] gap-4">
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Sign-in policy</CardTitle>
+            <CardDescription>Fixed by the security requirements.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <dl className="grid grid-cols-[1fr_auto] gap-2 text-sm">
+              <dt className="text-muted-foreground">Idle timeout</dt>
+              <dd>{policy.idleMinutes} minutes</dd>
+              <dt className="text-muted-foreground">Maximum session</dt>
+              <dd>{policy.absoluteHours} hours</dd>
+              <dt className="text-muted-foreground">Lockout</dt>
+              <dd>
+                after {policy.lockAfterFailures} failures, for {policy.lockMinutes} minutes
+              </dd>
+              <dt className="text-muted-foreground">Two-factor authentication</dt>
+              <dd>Required for everyone</dd>
+            </dl>
+          </CardContent>
+        </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Snapshot retention</CardTitle>
-          <CardDescription>
-            How long quick pre-update snapshots are kept before they are deleted automatically.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <RetentionForm days={res.data.snapshotRetentionDays} />
-        </CardContent>
-      </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Snapshot retention</CardTitle>
+            <CardDescription>
+              How long quick pre-update snapshots are kept before they are deleted automatically.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <RetentionForm days={res.data.snapshotRetentionDays} />
+          </CardContent>
+        </Card>
+      </div>
+      <div className="grid gap-4">
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Health checks</CardTitle>
+            <CardDescription>
+              The homepage is always checked; wp-admin only if switched on below. Extra paths,
+              response-time threshold, and optional debug.log scanning apply to every site.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <HealthCheckForm value={res.data.healthCheck} />
+          </CardContent>
+        </Card>
+      </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Health checks</CardTitle>
-          <CardDescription>
-            The homepage is always checked; wp-admin only if switched on below. Extra paths,
-            response-time threshold, and optional debug.log scanning apply to every site (spec
-            §6.6).
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <HealthCheckForm value={res.data.healthCheck} />
-        </CardContent>
-      </Card>
-
-      <Card className="lg:col-span-2">
-        <CardHeader>
-          <CardTitle className="text-base">Notifications</CardTitle>
-          <CardDescription>
-            In-app alerts always appear in the alert centre. Choose which events also go to email
-            and Slack (spec §6.8). Credentials stay in the server environment.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <NotificationsForm
-            prefs={res.data.notificationPrefs}
-            configured={{
-              email: integrations.find((i) => i.key === "smtp")?.status === "configured",
-              slack: integrations.find((i) => i.key === "slack")?.status === "configured",
-            }}
-          />
-        </CardContent>
-      </Card>
+      <CollapsibleCard
+        className="lg:col-span-2"
+        title="Notifications"
+        description="In-app alerts always appear in the alert centre. Choose which events also go to email and Jira. Credentials stay in the server environment."
+      >
+        <NotificationsForm
+          prefs={res.data.notificationPrefs}
+          configured={{
+            email: integrations.find((i) => i.key === "smtp")?.status === "configured",
+            jira: integrations.find((i) => i.key === "jira")?.status === "configured",
+          }}
+        />
+      </CollapsibleCard>
     </div>
   );
 }

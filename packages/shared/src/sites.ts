@@ -1,6 +1,6 @@
 // Contracts for the site registry, vault credentials and approvals (Build Order step 5).
 import { z } from "zod";
-import { PluginName, WpPath } from "./commands";
+import { PhpBinary, PluginName, WpPath } from "./commands";
 import {
   CredentialRef,
   HostKeyFingerprint,
@@ -11,12 +11,23 @@ import {
 } from "./queue";
 import { BACKUP_KEY_REF } from "./backups";
 import { UptimeSummary } from "./monitoring";
+import {
+  JIRA_CONFIG_REF,
+  JiraConfigValue,
+  SMTP_CONFIG_REF,
+  SmtpConfigValue,
+  WPENGINE_CONFIG_REF,
+  WpEngineConfigValue,
+} from "./integrations";
 import { API_KEY_NAMES, VulnSummary } from "./vulnerabilities";
 
 const id = z.string().regex(/^[a-z0-9]{1,64}$/);
 const iso = z.iso.datetime();
 
 export const HostKind = z.enum(["WPENGINE", "OTHER"]);
+/** WORDPRESS uses WP-CLI. CUSTOM is any other site reached by SSH (A193). */
+export const SitePlatform = z.enum(["WORDPRESS", "CUSTOM"]);
+export type SitePlatform = z.infer<typeof SitePlatform>;
 export const EnvKind = z.enum(["PRODUCTION", "STAGING"]);
 export type EnvKind = z.infer<typeof EnvKind>;
 export const SiteTag = z
@@ -32,12 +43,15 @@ export const EnvironmentInput = z.object({
   sshUser: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
   wpPath: WpPath,
   credentialRef: CredentialRef,
+  /** Optional PHP binary for WP-CLI when default CLI lacks mysqli (A186). Null = use host default. */
+  wpCliPhp: PhpBinary.nullable().optional(),
 });
 export type EnvironmentInput = z.infer<typeof EnvironmentInput>;
 
 export const CreateSiteRequest = z.object({
   name: z.string().trim().min(1).max(100),
   host: HostKind,
+  platform: SitePlatform.default("WORDPRESS"),
   tags: z.array(SiteTag).max(10),
   production: EnvironmentInput,
   staging: EnvironmentInput.nullable(),
@@ -47,57 +61,200 @@ export const CreateSiteRequest = z.object({
 export const UpdateSiteRequest = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   host: HostKind.optional(),
+  platform: SitePlatform.optional(),
   tags: z.array(SiteTag).max(10).optional(),
   production: EnvironmentInput.optional(),
   staging: EnvironmentInput.nullable().optional(),
 });
 
 /**
- * Optional dedicated SFTP for the Files tab (A180/A182). WP Engine SSH gateway has no real SFTP
- * subsystem (slow ShellFs); FileZilla-style `*.sftp.wpengine.com:2222` is fast. Auth may be an
- * SSH vault key or an SFTP password (sealed to the vault; never returned).
+ * Standalone Files connection (A180/A182/A185) — FileZilla Site Manager style.
+ * Never uses the site's Overview SSH/ShellFs path. Password values are sealed to the vault.
  */
-const FilesSftpBase = z.object({
+export const FilesProtocol = z.enum(["sftp", "ftp", "ftps"]);
+export type FilesProtocol = z.infer<typeof FilesProtocol>;
+
+export const FilesLogonType = z.enum(["normal", "key", "anonymous"]);
+export type FilesLogonType = z.infer<typeof FilesLogonType>;
+
+const FilesConnectionBase = z.object({
+  protocol: FilesProtocol.default("sftp"),
   host: SshHost,
-  port: z.number().int().min(1).max(65535).default(2222),
+  port: z.number().int().min(1).max(65535),
   user: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
   path: WpPath,
 });
 
-export const FilesSftpConnection = z.discriminatedUnion("authKind", [
-  FilesSftpBase.extend({
+export const FilesSftpConnection = z
+  .discriminatedUnion("logonType", [
+    FilesConnectionBase.extend({
+      logonType: z.literal("key"),
+      credentialRef: CredentialRef,
+    }),
+    FilesConnectionBase.extend({
+      logonType: z.literal("normal"),
+      /** Required when first saving or rotating; omit to keep the stored password. */
+      password: z.string().min(1).max(128).optional(),
+    }),
+    FilesConnectionBase.extend({
+      logonType: z.literal("anonymous"),
+    }),
+  ])
+  .superRefine((value, ctx) => {
+    if (value.logonType === "key" && value.protocol !== "sftp") {
+      ctx.addIssue({
+        code: "custom",
+        message: "Key file logon is only available for SFTP",
+        path: ["logonType"],
+      });
+    }
+    if (value.logonType === "anonymous" && value.user !== "anonymous") {
+      ctx.addIssue({
+        code: "custom",
+        message: "Anonymous logon requires user anonymous",
+        path: ["user"],
+      });
+    }
+  });
+export type FilesSftpConnection = z.infer<typeof FilesSftpConnection>;
+
+/** @deprecated Use logonType; kept for reading older clients that still send authKind. */
+export const FilesSftpConnectionLegacy = z.discriminatedUnion("authKind", [
+  FilesConnectionBase.extend({
     authKind: z.literal("key"),
     credentialRef: CredentialRef,
   }),
-  FilesSftpBase.extend({
+  FilesConnectionBase.extend({
     authKind: z.literal("password"),
-    /** Required when first enabling password auth or rotating; omit to keep the stored password. */
     password: z.string().min(1).max(128).optional(),
   }),
 ]);
-export type FilesSftpConnection = z.infer<typeof FilesSftpConnection>;
 
 export const FilesSftpConnectionView = z.object({
   enabled: z.boolean(),
+  protocol: FilesProtocol.nullable(),
   host: z.string().nullable(),
   port: z.number().int().nullable(),
   user: z.string().nullable(),
   path: z.string().nullable(),
-  authKind: z.enum(["key", "password"]),
+  logonType: FilesLogonType,
   credentialRef: z.string().nullable(),
-  /** True when a password is stored in the vault (value never returned). */
+  /** True when a Normal-logon password is stored in the vault (value never returned). */
   passwordSet: z.boolean(),
   hostKeyPinned: z.boolean(),
 });
 export type FilesSftpConnectionView = z.infer<typeof FilesSftpConnectionView>;
 
-/** PUT body: null clears the dedicated SFTP settings. */
-export const FilesSftpConnectionUpdate = z.union([FilesSftpConnection, z.null()]);
+export function defaultPortForFilesProtocol(protocol: FilesProtocol): number {
+  return protocol === "sftp" ? 2222 : 21;
+}
+
+export function normalizeFilesLogonKind(kind: string | null | undefined): FilesLogonType {
+  if (kind === "key") return "key";
+  if (kind === "anonymous") return "anonymous";
+  // Legacy A182 "password" and unset → Normal (user+password).
+  return "normal";
+}
+
+/** PUT body: null clears the Files connection. Accepts logonType (A185) or legacy authKind. */
+export const FilesSftpConnectionUpdate = z.union([
+  FilesSftpConnection,
+  FilesSftpConnectionLegacy.transform((v): FilesSftpConnection => {
+    if (v.authKind === "key") {
+      return {
+        protocol: v.protocol ?? "sftp",
+        host: v.host,
+        port: v.port,
+        user: v.user,
+        path: v.path,
+        logonType: "key",
+        credentialRef: v.credentialRef,
+      };
+    }
+    return {
+      protocol: v.protocol ?? "sftp",
+      host: v.host,
+      port: v.port,
+      user: v.user,
+      path: v.path,
+      logonType: "normal",
+      ...(v.password ? { password: v.password } : {}),
+    };
+  }),
+  z.null(),
+]);
 export type FilesSftpConnectionUpdate = z.infer<typeof FilesSftpConnectionUpdate>;
+
+/**
+ * Overview SSH uses the sealed Files password when Files is SFTP + Normal logon on the same
+ * host, port, and user (A190). Other hosts stay on the vault SSH key.
+ */
+export function overviewUsesFilesPassword(env: {
+  sshHost: string;
+  sshPort: number;
+  sshUser: string;
+  filesHost: string | null;
+  filesPort: number | null;
+  filesUser: string | null;
+  filesProtocol: string | null;
+  filesLogon: string | null;
+  passwordStored: boolean;
+}): boolean {
+  if (!env.passwordStored) return false;
+  if (!env.filesHost || env.filesHost !== env.sshHost) return false;
+  if (env.filesPort == null || env.filesPort !== env.sshPort) return false;
+  if (!env.filesUser || env.filesUser !== env.sshUser) return false;
+  if ((env.filesProtocol ?? "sftp") !== "sftp") return false;
+  return normalizeFilesLogonKind(env.filesLogon) === "normal";
+}
+
+/**
+ * Vault ref + host key for that password login. Null when Overview should keep key auth.
+ * Never returns the password itself.
+ */
+export function overviewFilesPasswordAuth(env: {
+  sshHost: string;
+  sshPort: number;
+  sshUser: string;
+  hostKey: string | null;
+  filesSftpHost?: string | null;
+  filesSftpPort?: number | null;
+  filesSftpUser?: string | null;
+  filesSftpProtocol?: string | null;
+  filesSftpCredentialRef?: string | null;
+  filesSftpAuthKind?: string | null;
+  filesSftpHostKey?: string | null;
+}): { credentialRef: string; hostKey: string | null } | null {
+  const ref = env.filesSftpCredentialRef ?? "";
+  if (!ref.startsWith("FILES_SFTP_") || !CredentialRef.safeParse(ref).success) return null;
+  if (
+    !overviewUsesFilesPassword({
+      sshHost: env.sshHost,
+      sshPort: env.sshPort,
+      sshUser: env.sshUser,
+      filesHost: env.filesSftpHost ?? null,
+      filesPort: env.filesSftpPort ?? null,
+      filesUser: env.filesSftpUser ?? null,
+      filesProtocol: env.filesSftpProtocol ?? null,
+      filesLogon: env.filesSftpAuthKind ?? null,
+      passwordStored: true,
+    })
+  ) {
+    return null;
+  }
+  const filesPin =
+    env.filesSftpHostKey && HostKeyFingerprint.safeParse(env.filesSftpHostKey).success
+      ? env.filesSftpHostKey
+      : null;
+  return { credentialRef: ref, hostKey: env.hostKey ?? filesPin };
+}
 
 /** Stable vault name for an environment's Files SFTP password (A182). */
 export function filesSftpPasswordRefFor(environmentId: string): string {
-  const id = environmentId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 40);
+  const id = environmentId
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toUpperCase()
+    .slice(0, 40);
   return `FILES_SFTP_${id}`;
 }
 
@@ -142,6 +299,7 @@ export const SiteView = z.object({
   name: z.string(),
   url: z.string(),
   host: HostKind,
+  platform: SitePlatform.default("WORDPRESS"),
   tags: z.array(z.string()),
   archived: z.boolean(),
   createdAt: iso,
@@ -290,6 +448,9 @@ export type CredentialView = z.infer<typeof CredentialView>;
 export const CredentialList = z.object({ credentials: z.array(CredentialView) });
 export const CreateCredentialRequest = z.object({ name: CredentialRef });
 export const CreateCredentialResponse = z.object({ name: CredentialRef, publicKey: z.string() });
+/** Same shape as create: public half only. */
+export const CredentialPublicKeyResponse = CreateCredentialResponse;
+export const DeleteCredentialRequest = z.object({ name: CredentialRef });
 
 // ---- Integration API keys (A133) -------------------------------------------------------------
 // Entered in Settings → Credentials after a second Admin approves; stored only in the vault.
@@ -307,7 +468,8 @@ export const ApiKeyValue = z
   .trim()
   .regex(/^[A-Za-z0-9._-]{16,300}$/, "16–300 letters, digits, dots, dashes or underscores");
 
-export const SetApiKeyRequest = z.object({ approvalId: id, value: ApiKeyValue });
+/** The value is checked per key name by apiKeyValueFor (some keys are JSON, A217). */
+export const SetApiKeyRequest = z.object({ approvalId: id, value: z.string().min(1).max(4000) });
 
 /** The backup encryption key: exactly 32 bytes as hex (`openssl rand -hex 32`), A145. */
 export const BackupKeyValue = z
@@ -317,7 +479,11 @@ export const BackupKeyValue = z
 
 /** Value rules per key name. */
 export function apiKeyValueFor(name: string) {
-  return name === BACKUP_KEY_REF ? BackupKeyValue : ApiKeyValue;
+  if (name === BACKUP_KEY_REF) return BackupKeyValue;
+  if (name === JIRA_CONFIG_REF) return JiraConfigValue;
+  if (name === SMTP_CONFIG_REF) return SmtpConfigValue;
+  if (name === WPENGINE_CONFIG_REF) return WpEngineConfigValue;
+  return ApiKeyValue;
 }
 
 export const ApiKeyStatus = z.object({
@@ -332,6 +498,8 @@ export const ApiKeyStatus = z.object({
       status: z.enum(["PENDING", "APPROVED"]),
       ownRequest: z.boolean(),
       requestedBy: z.string().nullable(),
+      /** The caller may cancel it: its requester, or a Super Admin. */
+      canCancel: z.boolean(),
       /** Approved requests only: the requester can enter the key until then. */
       usableUntil: iso.nullable(),
     })

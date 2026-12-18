@@ -1,6 +1,6 @@
 // Spec screen 5: the site header and tabs shared by Overview, Plugins & themes, Emergency and
-// Logs. Later-phase tabs (DNS, visual checks) show as "soon".
-import { can, isClientViewer } from "@ulixops/shared";
+// Logs. Later-phase tabs show as "soon".
+import { isClientViewer, canUser } from "@ulixops/shared";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { ActionForm } from "@/components/action-form";
@@ -11,7 +11,9 @@ import { loadSite } from "@/lib/site";
 import { HOST_LABELS } from "@/lib/site-status";
 import { setArchivedAction } from "../../actions";
 import { SiteActivity } from "./site-activity";
+import { SiteAutoSync } from "./site-auto-sync";
 import { SiteTabs } from "./site-tabs";
+import { BackLink } from "@/components/back-link";
 
 export default async function SiteLayout({
   children,
@@ -22,14 +24,14 @@ export default async function SiteLayout({
 }) {
   const { user } = await requireSession();
   const site = await loadSite((await params).id);
-  const manage = can(user.role, "sites.manage");
+  const manage = canUser(user, "sites.manage");
   const clientViewer = isClientViewer(user.role);
+  // Auto-sync (owner request): same permissions as the manual buttons, never on archived sites.
+  const autoSync = !clientViewer && !site.archived && canUser(user, "sites.refresh");
 
   return (
     <div className="grid min-w-0 gap-4">
-      <Link href="/sites" className="text-sm text-muted-foreground hover:text-foreground">
-        ← Sites
-      </Link>
+      <BackLink href="/sites">Sites</BackLink>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="grid gap-1">
           <h1 className="text-xl font-semibold tracking-tight">
@@ -50,6 +52,7 @@ export default async function SiteLayout({
               {site.url.replace(/^https?:\/\//, "")}
             </a>{" "}
             · {HOST_LABELS[site.host]}
+            {site.platform === "CUSTOM" ? " · Custom" : ""}
             {site.tags.length > 0 && ` · ${site.tags.join(", ")}`}
           </p>
         </div>
@@ -86,7 +89,7 @@ export default async function SiteLayout({
         <Notice>
           {site.pendingApprovals === 1 ? "A change is" : `${site.pendingApprovals} changes are`}{" "}
           waiting for another Admin.{" "}
-          {can(user.role, "approvals.decide") && (
+          {canUser(user, "approvals.decide") && (
             <Link href="/approvals" className="text-link hover:underline">
               Open Approvals
             </Link>
@@ -94,8 +97,19 @@ export default async function SiteLayout({
         </Notice>
       )}
 
+      {autoSync && (
+        <SiteAutoSync
+          siteId={site.id}
+          siteName={site.name}
+          envs={[...site.environments]
+            .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "PRODUCTION" ? -1 : 1))
+            .map((e) => ({ kind: e.kind, pinned: e.hostKey !== null }))}
+          canTest={manage}
+          custom={site.platform === "CUSTOM"}
+        />
+      )}
       {!clientViewer && <SiteActivity siteId={site.id} />}
-      <SiteTabs siteId={site.id} clientViewer={clientViewer} />
+      <SiteTabs siteId={site.id} clientViewer={clientViewer} custom={site.platform === "CUSTOM"} />
       {children}
     </div>
   );

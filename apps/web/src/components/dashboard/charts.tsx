@@ -18,7 +18,7 @@ function Bar({
   return (
     <svg width="100%" height={h} role="img" aria-label={label} className="block">
       <title>{label}</title>
-      <rect width="100%" height={h} rx={h / 2} className="fill-muted" />
+      <rect width="100%" height={h} rx={h / 2} className="fill-foreground/10" />
       {pct > 0 && (
         <rect width={`${Math.min(100, pct)}%`} height={h} rx={h / 2} className={className} />
       )}
@@ -37,12 +37,19 @@ export function SegmentBar({ segments, ariaLabel }: { segments: Seg[]; ariaLabel
     <div className="grid gap-2">
       <svg width="100%" height={12} role="img" aria-label={ariaLabel} className="block">
         <title>{ariaLabel}</title>
-        <rect width="100%" height={12} rx={6} className="fill-muted" />
+        <rect width="100%" height={12} rx={6} className="fill-foreground/10" />
         {segments.map((seg) => {
           if (seg.count <= 0) return null;
           const w = (seg.count / total) * 100;
           const el = (
-            <rect key={seg.key} x={`${x}%`} width={`${w}%`} height={12} className={seg.fill}>
+            <rect
+              key={seg.key}
+              x={`${x + 0.3}%`}
+              width={`${Math.max(0, w - 0.6)}%`}
+              height={12}
+              rx={6}
+              className={seg.fill}
+            >
               <title>{`${seg.label}: ${seg.count}`}</title>
             </rect>
           );
@@ -219,7 +226,7 @@ export function RingStat({
   hint?: string;
   tone?: StatTone;
 }) {
-  const r = 34;
+  const r = 33;
   const c = 2 * Math.PI * r;
   const pct = total > 0 ? Math.min(1, value / total) : 0;
   const dash = Math.max(pct > 0 ? 4 : 0, pct * c);
@@ -234,14 +241,14 @@ export function RingStat({
         className="shrink-0"
       >
         <title>{`${label}: ${value}${total > 0 ? ` of ${total}` : ""}`}</title>
-        <circle cx="44" cy="44" r={r} className="fill-none stroke-muted" strokeWidth="8" />
+        <circle cx="44" cy="44" r={r} className="fill-none stroke-foreground/10" strokeWidth="10" />
         {dash > 0 && (
           <circle
             cx="44"
             cy="44"
             r={r}
             className={`fill-none ${RING_STROKE[tone]}`}
-            strokeWidth="8"
+            strokeWidth="10"
             strokeLinecap="round"
             strokeDasharray={`${dash} ${c}`}
             transform="rotate(-90 44 44)"
@@ -251,7 +258,7 @@ export function RingStat({
           x="44"
           y="50"
           textAnchor="middle"
-          className="fill-foreground font-semibold"
+          className="fill-foreground font-semibold tracking-tight"
           fontSize="22"
         >
           {value}

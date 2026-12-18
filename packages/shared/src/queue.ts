@@ -1,36 +1,56 @@
+import {
+  JiraAssignInput,
+  JiraCommentInput,
+  JiraCommentsInput,
+  JiraSyncInput,
+  JiraTaskInput,
+  MailSendInput,
+} from "./integrations";
 import { z } from "zod";
-import { DriveFileId, RestoreScope } from "./backups";
+import { DriveFileId, RestoreScope, SnapshotLocation } from "./backups";
 import { CfId, DnsChangeOp, MAX_DNS_CHANGES, MAX_PURGE_URLS } from "./dns";
 import { DebugConstants } from "./errorlog";
 import { ExpiryCheckRequest, MAX_EXPIRY_HOSTS, MAX_UPTIME_PROBES, UptimeProbe } from "./monitoring";
 import { Command, PluginName, SiteAddress, WpPath } from "./commands";
 import { SiteFilesOp } from "./files";
 import { API_KEY_NAMES, MAX_WANTED_SOFTWARE, WantedSoftware } from "./vulnerabilities";
-import { MAX_VISUAL_PAGES, VisualCaptureMode, VisualPageRequest } from "./visual";
+import {
+  MAX_VISUAL_PAGES,
+  MAX_VISUAL_SELECTORS,
+  VisualCaptureMode,
+  VisualDiscoverySettings,
+  VisualPageRequest,
+  VisualSelector,
+} from "./visual";
 
 /** BullMQ queue for every remote operation. Only apps/runner consumes it. */
 export const REMOTE_QUEUE = "remote-ops";
 
 /**
- * Separate queue for the 5-minute uptime probes (A149), so they never wait behind long SSH
+ * Separate queue for the 1-minute uptime probes (A149, A207), so they never wait behind long SSH
  * jobs (scans, backups) and get refused as stale. Only apps/runner consumes it.
  */
 export const MONITOR_QUEUE = "monitor-ops";
+/** Job types that go to MONITOR_QUEUE; its worker refuses anything else. */
+export const MONITOR_JOB_TYPES = ["monitor.uptime"] as const;
+
 /**
- * Job types that go to MONITOR_QUEUE; its worker refuses anything else. Quick network-only jobs
- * (uptime probes, Cloudflare API calls, A156) that must never wait behind SSH work.
+ * Cloudflare API calls (A156) get their own queue (A208): with uptime every minute (A207) the
+ * single monitor-ops slot was almost always busy, so a DNS refresh waited past its 60 s timeout.
+ * Quick network-only jobs, no SSH. Only apps/runner consumes it.
  */
-export const MONITOR_JOB_TYPES = [
-  "monitor.uptime",
+export const DNS_QUEUE = "dns-ops";
+export const DNS_JOB_TYPES = [
   "dns.zones",
   "dns.records",
   "dns.apply",
   "dns.purge",
+  "cf.insights",
 ] as const;
 
 /**
  * Playwright screenshots (A163) can take minutes; they get their own queue so they never block
- * the 5-minute uptime probes on monitor-ops, and never wait behind malware/backup SSH work.
+ * the 1-minute uptime probes on monitor-ops, and never wait behind malware/backup SSH work.
  */
 export const VISUAL_QUEUE = "visual-ops";
 export const VISUAL_JOB_TYPES = ["site.visual.capture"] as const;
@@ -39,6 +59,16 @@ export const VISUAL_JOB_TYPES = ["site.visual.capture"] as const;
 export const CredentialRef = z
   .string()
   .regex(/^[A-Z][A-Z0-9_]{2,63}$/, "Capitals, digits and _ only, e.g. SSH_KEY_CLIENT_SITE");
+
+/**
+ * Which company's vault secrets a job may use (A199): the company's organization id, or
+ * "platform" for Ulix Digital, whose secrets keep their plain names. Always required, so a
+ * job that forgets it fails validation instead of falling back to Ulix's secrets. The runner stores
+ * and reads a company's secrets under a name prefixed with this scope, so a company can never
+ * reach another company's (or Ulix's) SSH keys, whatever credentialRef it enters.
+ */
+export const VaultScope = z.union([z.literal("platform"), z.string().regex(/^[a-z0-9]{20,40}$/)]);
+export type VaultScope = z.infer<typeof VaultScope>;
 
 /** OpenSSH-style host key fingerprint: SHA256:<43 base64 chars>. */
 export const HostKeyFingerprint = z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/);
@@ -62,18 +92,32 @@ export const SshTarget = z.object({
   user: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
   wpPath: WpPath,
   credentialRef: CredentialRef,
+  /** Company vault scope (A199). */
+  vaultScope: VaultScope,
   /** Pinned on the first successful test; null means "trust on first use". */
   hostKey: HostKeyFingerprint.nullable(),
   /**
-   * Dedicated SFTP endpoint (A180): do not fall back to ShellFs over SSH exec when the SFTP
+   * Files connection (A180/A185): do not fall back to ShellFs over SSH exec when the SFTP
    * subsystem is missing — that path is what makes WP Engine SSH gateway feel slow.
    */
   nativeSftpOnly: z.boolean().optional(),
   /**
-   * How to authenticate with `credentialRef` (A182). Default `key` (SSH private key).
-   * `password` = vault secret is an SFTP password (Files dedicated endpoint only).
+   * How to authenticate with `credentialRef` (A182/A185). Default `key` (SSH private key).
+   * `password` = vault secret is a password (Normal logon). `anonymous` = no vault secret.
    */
-  authMode: z.enum(["key", "password"]).optional(),
+  authMode: z.enum(["key", "password", "anonymous"]).optional(),
+  /** Files transport (A185). Default `sftp` for Overview SSH jobs and legacy Files. */
+  protocol: z.enum(["sftp", "ftp", "ftps"]).optional(),
+  /**
+   * PHP CLI binary for WP-CLI (`WP_CLI_PHP`, A186). Set when default php lacks mysqli
+   * (e.g. SWCP: `/usr/bin/php8.2` while `php8.4` has no mysql extension).
+   */
+  wpCliPhp: z
+    .string()
+    .regex(/^\/(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/)
+    .optional(),
+  /** When `custom`, Test connection stops after SSH (A193). */
+  sitePlatform: z.enum(["wordpress", "custom"]).optional(),
 });
 export type SshTarget = z.infer<typeof SshTarget>;
 
@@ -91,9 +135,29 @@ export const BackupId = z.string().regex(/^[a-z0-9]{1,64}$/);
 export const SealKeyId = z.string().regex(/^[0-9a-f]{32}$/);
 
 /** Every job the runner accepts. Job data never contains a secret or free-form shell text. */
+export const StripeCustomerId = z.string().regex(/^cus_[A-Za-z0-9]{6,64}$/);
+export const StripeSubscriptionId = z.string().regex(/^sub_[A-Za-z0-9]{6,64}$/);
+export const StripePriceId = z.string().regex(/^price_[A-Za-z0-9]{6,64}$/);
+const StripeOrgId = z.string().regex(/^[a-z0-9]{20,40}$/);
+
 export const RunnerJob = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("credentials.list") }),
-  z.object({ type: z.literal("credentials.create"), name: CredentialRef }),
+  z.object({ type: z.literal("credentials.list"), vaultScope: VaultScope }),
+  z.object({
+    type: z.literal("credentials.create"),
+    name: CredentialRef,
+    vaultScope: VaultScope,
+  }),
+  /** Derive the OpenSSH public line from the vault private key (never returns the private half). */
+  z.object({
+    type: z.literal("credentials.publicKey"),
+    name: CredentialRef,
+    vaultScope: VaultScope,
+  }),
+  z.object({
+    type: z.literal("credentials.delete"),
+    name: CredentialRef,
+    vaultScope: VaultScope,
+  }),
   z.object({
     type: z.literal("site.test"),
     target: SshTarget,
@@ -126,11 +190,8 @@ export const RunnerJob = z.discriminatedUnion("type", [
     plugin: PluginName,
     includesDb: z.boolean(),
     asset: z.enum(["plugin", "theme"]).optional(),
-    /** Needed to decrypt content-addressed blobs (A103). */
-    location: z
-      .string()
-      .regex(/^quick\/([a-z0-9]{1,64}|content\/[0-9a-f]{64})\.bin$/)
-      .optional(),
+    /** The snapshot's Google Drive file, `drive:<fileId>` (A211). */
+    location: SnapshotLocation,
   }),
   z.object({
     type: z.literal("site.health"),
@@ -229,14 +290,54 @@ export const RunnerJob = z.discriminatedUnion("type", [
     restore: DebugConstants.optional(),
   }),
   /** Delete files UlixOps made on Drive: expired safety copies (A152). */
-  z.object({ type: z.literal("drive.delete"), fileIds: z.array(DriveFileId).min(1).max(50) }),
+  z.object({
+    type: z.literal("drive.delete"),
+    fileIds: z.array(DriveFileId).min(1).max(50),
+    /** A company's own Drive (A226); absent = Ulix Digital's. */
+    vaultScope: VaultScope.optional(),
+  }),
   /** Drive connection: what is set up, and the account's storage (A145). */
-  z.object({ type: z.literal("drive.status") }),
+  z.object({ type: z.literal("drive.status"), vaultScope: VaultScope.optional() }),
+  /** A Jira task and an email, sent with settings read from the vault (A217). */
+  JiraTaskInput.extend({ type: z.literal("jira.create") }),
+  /** Assign, read back, comment on and describe Jira tasks (A231); the token stays in the vault. */
+  JiraAssignInput.extend({ type: z.literal("jira.assign") }),
+  JiraSyncInput.extend({ type: z.literal("jira.sync") }),
+  JiraCommentInput.extend({ type: z.literal("jira.comment") }),
+  JiraCommentsInput.extend({ type: z.literal("jira.comments") }),
+  z.object({ type: z.literal("jira.info") }),
+  MailSendInput.extend({ type: z.literal("mail.send") }),
+  /** Stripe (A204): Ulix Digital's account; the key stays in the runner's vault. */
+  z.object({
+    type: z.literal("billing.checkout"),
+    orgId: StripeOrgId,
+    companyName: z.string().min(1).max(80),
+    email: z.email().max(254),
+    customerId: StripeCustomerId.nullable(),
+    priceId: StripePriceId,
+    successUrl: z.url({ protocol: /^https?$/ }).max(300),
+    cancelUrl: z.url({ protocol: /^https?$/ }).max(300),
+  }),
+  z.object({
+    type: z.literal("billing.portal"),
+    customerId: StripeCustomerId,
+    returnUrl: z.url({ protocol: /^https?$/ }).max(300),
+  }),
+  z.object({
+    type: z.literal("billing.changePlan"),
+    subscriptionId: StripeSubscriptionId,
+    priceId: StripePriceId,
+  }),
   /** "Sign in with Google": the consent page URL (PKCE verifier stays in the runner). */
-  z.object({ type: z.literal("drive.auth.start"), redirectUri: z.url().max(300) }),
+  z.object({
+    type: z.literal("drive.auth.start"),
+    redirectUri: z.url().max(300),
+    vaultScope: VaultScope.optional(),
+  }),
   /** Google's reply: the code is sealed to the runner, like API keys (A133). */
   z.object({
     type: z.literal("drive.auth.finish"),
+    vaultScope: VaultScope.optional(),
     state: z.string().regex(/^[a-f0-9]{32}$/),
     keyId: SealKeyId,
     ciphertext: z
@@ -260,6 +361,8 @@ export const RunnerJob = z.discriminatedUnion("type", [
   /** Cloudflare (A156): every zone the token can see. */
   z.object({ type: z.literal("dns.zones") }),
   z.object({ type: z.literal("dns.records"), zoneId: CfId }),
+  /** Read-only traffic metrics, security settings and firewall events of one zone (A218). */
+  z.object({ type: z.literal("cf.insights"), zoneId: CfId }),
   /** Record changes in order; stops at the first failure. */
   z.object({
     type: z.literal("dns.apply"),
@@ -284,7 +387,13 @@ export const RunnerJob = z.discriminatedUnion("type", [
     type: z.literal("site.visual.capture"),
     checkId: BackupId,
     mode: VisualCaptureMode,
+    /** The environment whose baseline pictures this check compares with (once mode). */
+    environmentId: BackupId,
+    /** Pages to check. With discovery on, these are the seeds (homepage, health paths). */
     pages: z.array(VisualPageRequest).min(1).max(MAX_VISUAL_PAGES),
+    discovery: VisualDiscoverySettings,
+    /** CSS selectors of volatile content to leave out of the comparison (per site). */
+    ignore: z.array(VisualSelector).max(MAX_VISUAL_SELECTORS).default([]),
     sshHost: SshHost,
     viewportWidth: z.number().int().min(320).max(1920),
     viewportHeight: z.number().int().min(240).max(1080),
@@ -300,15 +409,18 @@ export const RunnerJob = z.discriminatedUnion("type", [
     type: z.literal("secrets.set"),
     name: z.enum(API_KEY_NAMES),
     keyId: SealKeyId,
+    // One RSA block is 512 characters; a long value (Jira config, A231) is an envelope of up to
+    // 4000 bytes plus 412 bytes of key, IV and tag.
     ciphertext: z
       .string()
       .regex(/^[A-Za-z0-9+/]+={0,2}$/)
-      .max(1024),
+      .max(6000),
   }),
   /** Store a Files-tab SFTP password in the vault (A182). Ciphertext only on the queue. */
   z.object({
     type: z.literal("secrets.setFilesSftpPassword"),
     name: FilesSftpPasswordRef,
+    vaultScope: VaultScope,
     keyId: SealKeyId,
     ciphertext: z
       .string()
@@ -321,6 +433,7 @@ export type RunnerJob = z.infer<typeof RunnerJob>;
 /** Which queue a job goes to. */
 export function queueForJob(type: RunnerJob["type"]): string {
   if ((VISUAL_JOB_TYPES as readonly string[]).includes(type)) return VISUAL_QUEUE;
+  if ((DNS_JOB_TYPES as readonly string[]).includes(type)) return DNS_QUEUE;
   if ((MONITOR_JOB_TYPES as readonly string[]).includes(type)) return MONITOR_QUEUE;
   return REMOTE_QUEUE;
 }
@@ -435,18 +548,14 @@ export const SnapshotJobResult = z.discriminatedUnion("hostKeyMismatch", [
     hostKey: HostKeyFingerprint,
     pluginVersion: z.string().max(50).nullable(),
     includesDb: z.boolean(),
-    /** Plaintext content hash (also encryption AAD for content-addressed blobs, A103). */
+    /** Plaintext content hash. */
     sha256: z
       .string()
       .regex(/^[0-9a-f]{64}$/)
       .nullable(),
     sizeBytes: z.number().int().nonnegative().nullable(),
-    /** Relative store path, e.g. quick/content/<sha>.bin or legacy quick/<backupId>.bin. */
-    location: z
-      .string()
-      .regex(/^quick\/([a-z0-9]{1,64}|content\/[0-9a-f]{64})\.bin$/)
-      .nullable(),
-    reused: z.boolean().optional(),
+    /** `drive:<fileId>`: the encrypted snapshot on Google Drive (A211). */
+    location: SnapshotLocation.nullable(),
     detail: z.string().max(2000),
     durationMs: z.number(),
   }),
@@ -516,3 +625,15 @@ export const MalwareScanResult = z.discriminatedUnion("hostKeyMismatch", [
   }),
 ]);
 export type MalwareScanResult = z.infer<typeof MalwareScanResult>;
+
+export const BillingCheckoutResult = z.object({
+  url: z.url({ protocol: /^https$/ }),
+  customerId: StripeCustomerId,
+});
+export const BillingPortalResult = z.object({ url: z.url({ protocol: /^https$/ }) });
+export const BillingChangePlanResult = z.object({ ok: z.literal(true) });
+/** Stripe isn't set up (no key in the vault) or refused the request; never carries the key. */
+export const BillingFailure = z.object({
+  error: z.enum(["billing_not_configured", "billing_failed"]),
+  detail: z.string().max(300),
+});

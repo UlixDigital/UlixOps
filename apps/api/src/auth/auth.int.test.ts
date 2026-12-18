@@ -1,7 +1,7 @@
 // End-to-end auth flows through the HTTP routes, against a real Postgres (TEST_DATABASE_URL).
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { asAppRole, resetData } from "../../test/db";
+import { asAppRole, resetData, PLATFORM_ORG_ID } from "../../test/db";
 import { createApp } from "../app";
 import { createPrisma } from "../db";
 import type { SecurityAlertEvent } from "../notify";
@@ -68,7 +68,9 @@ describe.runIf(DATABASE_URL)("auth flows (Postgres)", () => {
 
   /** CLI bootstrap → password → 2FA enrollment, as a new Admin would do it. */
   async function enrolledAdmin() {
-    const user = await db.user.create({ data: { email: EMAIL, role: "ADMIN" } });
+    const user = await db.user.create({
+      data: { orgId: PLATFORM_ORG_ID, email: EMAIL, role: "ADMIN" },
+    });
     const { token } = await issueSetupToken(db, user.id, SECRET, clock());
     const password = await post("/setup/password", {
       setupToken: token,
@@ -102,10 +104,15 @@ describe.runIf(DATABASE_URL)("auth flows (Postgres)", () => {
   }
 
   it("sets up the first admin: setup link → password → 2FA → session", async () => {
-    const user = await db.user.create({ data: { email: EMAIL, role: "ADMIN" } });
+    const user = await db.user.create({
+      data: { orgId: PLATFORM_ORG_ID, email: EMAIL, role: "ADMIN" },
+    });
     const { token } = await issueSetupToken(db, user.id, SECRET, clock());
 
-    expect((await post("/setup/inspect", { setupToken: token })).body).toEqual({ email: EMAIL });
+    expect((await post("/setup/inspect", { setupToken: token })).body).toEqual({
+      email: EMAIL,
+      company: null,
+    });
     const password = await post("/setup/password", {
       setupToken: token,
       password: PASSWORD,
@@ -136,6 +143,17 @@ describe.runIf(DATABASE_URL)("auth flows (Postgres)", () => {
       name: null,
       role: "ADMIN",
       viewTag: null,
+      orgId: PLATFORM_ORG_ID,
+      blockedPermissions: [],
+      avatarVersion: 0,
+    });
+    expect(session.body.org).toEqual({
+      id: PLATFORM_ORG_ID,
+      name: "Ulix Digital",
+      isPlatform: true,
+      status: "ACTIVE",
+      readOnly: false,
+      graceEndsAt: null,
     });
 
     expect((await post("/setup/inspect", { setupToken: token })).status).toBe(410);
@@ -152,7 +170,9 @@ describe.runIf(DATABASE_URL)("auth flows (Postgres)", () => {
   });
 
   it("rejects weak passwords and expired setup links", async () => {
-    const user = await db.user.create({ data: { email: EMAIL, role: "ADMIN" } });
+    const user = await db.user.create({
+      data: { orgId: PLATFORM_ORG_ID, email: EMAIL, role: "ADMIN" },
+    });
     const { token } = await issueSetupToken(db, user.id, SECRET, clock());
     const weak = await post("/setup/password", {
       setupToken: token,
@@ -329,5 +349,49 @@ describe.runIf(DATABASE_URL)("auth flows (Postgres)", () => {
     const meta = JSON.stringify(await db.auditLog.findMany());
     expect(meta).not.toContain(PASSWORD);
     expect(meta).not.toContain(sessionToken);
+  });
+
+  it("DEV_SKIP_2FA: a correct password starts a session directly and is audited (A197)", async () => {
+    const devAuth = new AuthService({
+      db,
+      guard: new LoginGuard(new MemoryCounter(clock), SECRET),
+      notifier: { alert: async () => undefined },
+      now: clock,
+      sessionSecret: SECRET,
+      totpKey: TOTP_KEY,
+      issuer: "UlixOps",
+      webauthn: { rpID: "localhost", rpName: "UlixOps", origin: "http://localhost:3000" },
+      dummyPasswordHash,
+      skipTwoFactor: true,
+    });
+    const devApp = createApp({ auth: devAuth });
+    const devPost = (path: string, body: object) => request(devApp).post(`/auth${path}`).send(body);
+    const user = await db.user.create({
+      data: {
+        orgId: PLATFORM_ORG_ID,
+        email: EMAIL,
+        role: "ADMIN",
+        passwordHash: await hashPassword(PASSWORD),
+        twoFactorEnabled: true,
+      },
+    });
+
+    const wrong = await devPost("/login", {
+      email: EMAIL,
+      password: "wrong password!",
+      context: ctx(),
+    });
+    expect(wrong.status).toBe(401);
+    expect(wrong.body.sessionToken).toBeUndefined();
+
+    const res = await devPost("/login", { email: EMAIL, password: PASSWORD, context: ctx() });
+    expect(res.status).toBe(200);
+    expect(res.body.challengeToken).toBeUndefined();
+    const session = await devPost("/session", { sessionToken: res.body.sessionToken });
+    expect(session.status).toBe(200);
+    const skipped = await db.auditLog.count({
+      where: { userId: user.id, action: "auth.login.2fa_skipped" },
+    });
+    expect(skipped).toBe(1);
   });
 });

@@ -39,7 +39,7 @@ function snapOk() {
     sizeBytes: 100,
     pluginVersion: "0.9.0",
     includesDb: false,
-    location: `quick/content/${"a".repeat(64)}.bin`,
+    location: "drive:fileAAAAAAAAAA",
     detail: "Snapshot captured",
     durationMs: 10,
   };
@@ -83,7 +83,6 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
   const db = createPrisma(asAppRole(ownerUrl));
   const now = () => NOW;
   let pluginDir = "";
-  let snapDir = "";
   let jobs: RunnerJob[] = [];
   let answer: (job: RunnerJob) => Promise<unknown> = async () => ({});
   const runner: RunnerClient = {
@@ -161,9 +160,7 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
   beforeEach(async () => {
     await resetData(ownerUrl);
     if (pluginDir) await rm(pluginDir, { recursive: true, force: true });
-    if (snapDir) await rm(snapDir, { recursive: true, force: true });
     pluginDir = await mkdtemp(path.join(tmpdir(), "ulixops-deploy-p-"));
-    snapDir = await mkdtemp(path.join(tmpdir(), "ulixops-deploy-s-"));
     jobs = [];
     answer = async (job) => {
       if (job.type === "site.snapshot") return snapOk();
@@ -178,14 +175,13 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
       now,
       runner,
       pluginStore: new PluginStore(pluginDir),
-      snapshotStore: new SnapshotStore(snapDir),
+      snapshotStore: new SnapshotStore(runner),
       sessionSecret: SECRET,
     });
   });
   afterAll(async () => {
     await db.$disconnect();
     if (pluginDir) await rm(pluginDir, { recursive: true, force: true });
-    if (snapDir) await rm(snapDir, { recursive: true, force: true });
   });
 
   it("deploys a single site without approval: snapshot → deploy → health", async () => {
@@ -326,6 +322,43 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
     ]);
   });
 
+  it("treats a deploy timeout as unknown: rolls back when unhealthy, reports a failure when healthy (A230)", async () => {
+    const admin = await make("ADMIN");
+    const plugin = await publish(admin.token);
+    const run = async (healthy: boolean, name: string) => {
+      const siteId = await addSite(admin.token, name, `https://${name}.example.test`);
+      jobs = [];
+      answer = async (job) => {
+        if (job.type === "site.snapshot" || job.type === "site.snapshot.restore") return snapOk();
+        if (job.type === "site.plugin.deploy") throw new Error("Runner did not answer in time");
+        if (job.type === "site.health") return healthy ? healthOk() : healthBad();
+        return {};
+      };
+      const created = await as(admin.token)
+        .post("/deployments", {
+          pluginSlug: plugin.slug,
+          version: plugin.version,
+          siteIds: [siteId],
+          stagingFirst: false,
+          pauseOnFailure: true,
+        })
+        .expect(201);
+      await waitFor(created.body.deployment.id, "PAUSED");
+      const view = await as(admin.token)
+        .get(`/deployments/${created.body.deployment.id}`)
+        .expect(200);
+      return { target: view.body.deployment.targets[0], types: jobs.map((j) => j.type) };
+    };
+
+    const broken = await run(false, "Broken");
+    expect(broken.target.status).toBe("ROLLED_BACK");
+    expect(broken.types).toContain("site.snapshot.restore");
+
+    const works = await run(true, "Works");
+    expect(works.target.status).toBe("FAILED");
+    expect(works.types).not.toContain("site.snapshot.restore");
+  });
+
   it("pauses rollouts a hub restart stranded and resumes them on request (A155)", async () => {
     const requester = await make("DEVELOPER", "dev@example.test");
     const admin = await make("ADMIN", "admin@example.test");
@@ -348,8 +381,11 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
       where: { deploymentId: id },
       orderBy: { id: "asc" },
     });
+    const first = targets[0];
+    expect(first).toBeDefined();
+    if (!first) throw new Error("expected deployment target");
     await db.deploymentTarget.update({
-      where: { id: targets[0]!.id },
+      where: { id: first.id },
       data: {
         status: "DEPLOYING",
         log: "Snapshot ready (x).\nDeploying plugin ZIP…",
@@ -358,8 +394,8 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
     });
     await db.backup.create({
       data: {
-        siteId: targets[0]!.siteId,
-        environmentId: targets[0]!.environmentId,
+        siteId: first.siteId,
+        environmentId: first.environmentId,
         kind: "QUICK_SNAPSHOT",
         status: "PENDING",
         location: "pending",
@@ -383,15 +419,15 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
       orderBy: { id: "asc" },
     });
     expect(after.map((t) => t.status)).toEqual(["PAUSED", "PAUSED"]);
-    expect(after[0]!.log).toMatch(/Deploying plugin ZIP…\nInterrupted by a hub restart/);
-    expect(after[0]!.log).toMatch(/pre-deploy snapshot is in Backups/);
+    expect(after[0]?.log).toMatch(/Deploying plugin ZIP…\nInterrupted by a hub restart/);
+    expect(after[0]?.log).toMatch(/pre-deploy snapshot is in Backups/);
     expect(await db.backup.count({ where: { status: "PENDING" } })).toBe(0);
     const row = await db.auditLog.findFirstOrThrow({ where: { action: "deployment.interrupted" } });
     expect(row).toMatchObject({ result: "alert", userId: null });
     expect(row.siteIds.sort()).toEqual([a, b].sort());
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ severity: "critical", siteIds: [targets[0]!.siteId] });
-    expect(sent[0]!.recipientUserIds).toEqual(
+    expect(sent[0]).toMatchObject({ severity: "critical", siteIds: [first.siteId] });
+    expect(sent[0]?.recipientUserIds).toEqual(
       expect.arrayContaining([admin.user.id, requester.user.id]),
     );
 
@@ -400,7 +436,7 @@ describe.runIf(TEST_DATABASE_URL)("deployments (Postgres)", () => {
 
     await as(admin.token).post(`/deployments/${id}/resume`).expect(200);
     await waitFor(id, "SUCCEEDED");
-    const done = await db.deploymentTarget.findUniqueOrThrow({ where: { id: targets[0]!.id } });
+    const done = await db.deploymentTarget.findUniqueOrThrow({ where: { id: first.id } });
     expect(done.status).toBe("DONE");
     expect(done.log).toMatch(/Interrupted by a hub restart[\s\S]*Resumed\.[\s\S]*Healthy\. Done\./);
   });

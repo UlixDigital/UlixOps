@@ -214,6 +214,17 @@ export type BackupView = z.infer<typeof BackupView>;
 export const BackupList = z.object({ backups: z.array(BackupView) });
 export const BackupResponse = z.object({ backup: BackupView });
 
+/** Super Admin hub delete of quick snapshots (A188). */
+export const DeleteQuickSnapshotsRequest = z.object({
+  ids: z.array(id).min(1).max(200),
+});
+export type DeleteQuickSnapshotsRequest = z.infer<typeof DeleteQuickSnapshotsRequest>;
+export const DeleteQuickSnapshotsResponse = z.object({
+  deleted: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+});
+export type DeleteQuickSnapshotsResponse = z.infer<typeof DeleteQuickSnapshotsResponse>;
+
 export const SnapshotActionResponse = SiteActionResponse.extend({
   backup: BackupView.nullable(),
 });

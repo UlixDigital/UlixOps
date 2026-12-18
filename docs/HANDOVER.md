@@ -6,18 +6,18 @@ Last updated: 2026-10-31. Read with `CLAUDE.md`, `docs/DEPLOY.md`, `docs/ROADMAP
 
 | Item                | Value                                                                                    |
 | ------------------- | ---------------------------------------------------------------------------------------- |
-| Provider            | **AWS EC2** (sole host — A120 / A127)                                                    |
-| SSH                 | `ulixops@18.218.128.255`                                                                 |
+| Provider            | **AWS EC2** m7i-flex.large, Ohio (sole host; moved 2026-12-03, A195)                     |
+| SSH                 | `ulixops@3.19.16.101`                                                                    |
 | Deploy key (laptop) | `~/.ssh/ulixops_deploy_ed25519` (`IdentitiesOnly=yes`)                                   |
 | URL                 | https://ulixops.ulixdigital.com                                                          |
 | On server           | `~/ulixops`, `~/ulixops.env`                                                             |
 | Compose             | `docker compose -f docker-compose.yml -f docker-compose.prod.yml` (load `~/ulixops.env`) |
-| Manual deploy       | **`DEPLOY_HOST=ulixops@18.218.128.255 sh scripts/deploy-direct.sh`** (no git)            |
-| Live revision       | `direct-20261030T185438Z` (as of handover)                                               |
+| Manual deploy       | **`DEPLOY_HOST=ulixops@3.19.16.101 sh scripts/deploy-direct.sh`** (no git)               |
+| Live revision       | `direct-20261204T141135Z` (as of 2026-12-04)                                             |
 | Live data           | **30** active sites, **5** Admin users                                                   |
 
 ```sh
-ssh -i ~/.ssh/ulixops_deploy_ed25519 -o IdentitiesOnly=yes ulixops@18.218.128.255
+ssh -i ~/.ssh/ulixops_deploy_ed25519 -o IdentitiesOnly=yes ulixops@3.19.16.101
 ```
 
 ## How to ship to live (preferred — no git / no GitHub Actions)
@@ -25,7 +25,7 @@ ssh -i ~/.ssh/ulixops_deploy_ed25519 -o IdentitiesOnly=yes ulixops@18.218.128.25
 Owner preference: **direct AWS deploy**. Do not depend on GitHub for live.
 
 ```sh
-DEPLOY_HOST=ulixops@18.218.128.255 sh scripts/deploy-direct.sh
+DEPLOY_HOST=ulixops@3.19.16.101 sh scripts/deploy-direct.sh
 ```
 
 What it does:
@@ -40,7 +40,7 @@ Takes several minutes. Mid-deploy, Cloudflare may briefly show “This page coul
 ### Do / don’t
 
 - **Do** run local checks before deploy: `pnpm format:check && pnpm lint && pnpm typecheck && pnpm test` (no `.github/` CI — A128).
-- **Do** keep `DEPLOY_HOST=ulixops@18.218.128.255`.
+- **Do** keep `DEPLOY_HOST=ulixops@3.19.16.101`.
 - **Don’t** require git commit/push for live.
 - **Don’t** put secrets in the synced tree; server keeps `~/ulixops.env`.
 - **Don’t** run a second `cloudflared` with the live tunnel token (A126).
@@ -63,58 +63,61 @@ Takes several minutes. Mid-deploy, Cloudflare may briefly show “This page coul
 
 ## Recent decisions (read full rows in `docs/DECISIONS.md`)
 
-| #         | What                                                                     |
-| --------- | ------------------------------------------------------------------------ |
-| A113      | Emergency tab: inventory first; live maintenance after paint             |
-| A114–A115 | Fast inventory refresh vs check-for-updates                              |
-| A116–A119 | Sites Quick actions via `POST /api/sites/quick-action`                   |
-| A120      | Live host = AWS EC2                                                      |
-| A121      | Server Actions Origin behind Cloudflare Tunnel                           |
-| A122–A125 | Sites list freshness / client fetch / SSR seed / CDN no-store            |
-| A124      | Prefer `deploy-direct.sh` (no git)                                       |
-| A126      | One tunnel connector only                                                |
-| A127      | AWS-only docs/memory                                                     |
-| A128      | No `.github/` — local checks + direct deploy                             |
-| A130–A133 | Phase 2: PHP tracker, Wordfence vuln feed, API-key cards                 |
-| A134      | Super Admin self-approval (granted only via server CLI)                  |
-| A138–A143 | Malware scans: ClamAV + YARA scanner sidecar, Security page              |
-| A144      | File integrity monitoring                                                |
-| A145–A147 | Weekly encrypted backups to Google Drive; Sign in with Google            |
-| A148      | Phase 3 order; SSL + domain expiry (TLS handshake + RDAP, runner)        |
-| A149      | Uptime: 5-min probes on `monitor-ops` queue, down after 2 fails          |
-| A150      | Site Deployments tab + real Last deploy / Last backup cards              |
-| A151      | Health checks: homepage only; wp-admin opt-in (default off)              |
-| A152      | Restore from Drive in the hub: approval, scope, 7-day safety copy        |
-| A153      | Planned "coming soon": built-in version control, no Git (V-1…V-7)        |
-| A154      | Sites table: URL under name, Host merged into tags, no wrapping          |
-| A156      | P3-3 Cloudflare DNS: one scoped token, snapshots, approval rollback      |
-| A157      | Restore into a chosen environment; prod ↔ staging with address change    |
-| A161      | Phase 4 order: PHP errors → scheduled updates → visual → reports → hosts |
-| A159/A167 | P4-1 PHP error log: UlixOps mu-plugin + private log (no wp-config)       |
-| A168      | Private log as php-errors.php (exit header) for WP Engine / nginx        |
-| A169      | Super Admin second-click approves stuck bulk PHP logging request         |
-| A170      | readFileHead — fix "Remote output exceeds 96 bytes" on Switch logging on |
-| A171      | Rich home Dashboard: ops/uptime/security charts + needs-attention        |
-| A172      | Super Admin can promote Admin→Super Admin in Users UI (2FA required)     |
-| A173      | Clearer restore prefix-check errors; dump grep accepts IF NOT EXISTS     |
-| A174      | Cross-env restore is a full clone both ways; target domain stays         |
-| A175      | New-device sign-in is notification-only (INFO, not an issue)             |
-| A176      | Auto-close fixed issues + credit solver / owner                          |
-| A177      | Dashboard charts for empty / text panels                                 |
-| A178      | Client Viewer: one `viewTag`, tag-scoped read-only fleet                 |
-| A179      | Site Files tab: SSH/SFTP browse + Admin create/edit/delete (full tree)   |
-| A180      | Files: fast ls listing + optional dedicated SFTP (FileZilla-style)       |
-| A181      | Files SFTP: soft auth errors + fill-from-site-SSH helper                 |
-| A182      | Files SFTP password auth (sealed vault; FileZilla-style)                 |
-| A183      | Files SFTP session pool (reuse sockets like FileZilla)                   |
-| A160      | P4-1b PHP error logging switch: safe on/off, leak probe, bulk approval   |
+| #         | What                                                                            |
+| --------- | ------------------------------------------------------------------------------- |
+| A113      | Emergency tab: inventory first; live maintenance after paint                    |
+| A114–A115 | Fast inventory refresh vs check-for-updates                                     |
+| A116–A119 | Sites Quick actions via `POST /api/sites/quick-action`                          |
+| A120      | Live host = AWS EC2                                                             |
+| A121      | Server Actions Origin behind Cloudflare Tunnel                                  |
+| A122–A125 | Sites list freshness / client fetch / SSR seed / CDN no-store                   |
+| A124      | Prefer `deploy-direct.sh` (no git)                                              |
+| A126      | One tunnel connector only                                                       |
+| A127      | AWS-only docs/memory                                                            |
+| A128      | No `.github/` — local checks + direct deploy                                    |
+| A130–A133 | Phase 2: PHP tracker, Wordfence vuln feed, API-key cards                        |
+| A134      | Super Admin self-approval (granted only via server CLI)                         |
+| A138–A143 | Malware scans: ClamAV + YARA scanner sidecar, Security page                     |
+| A144      | File integrity monitoring                                                       |
+| A145–A147 | Weekly encrypted backups to Google Drive; Sign in with Google                   |
+| A148      | Phase 3 order; SSL + domain expiry (TLS handshake + RDAP, runner)               |
+| A149      | Uptime: 5-min probes on `monitor-ops` queue, down after 2 fails                 |
+| A150      | Site Deployments tab + real Last deploy / Last backup cards                     |
+| A151      | Health checks: homepage only; wp-admin opt-in (default off)                     |
+| A152      | Restore from Drive in the hub: approval, scope, 7-day safety copy               |
+| A153      | Planned "coming soon": built-in version control, no Git (V-1…V-7)               |
+| A154      | Sites table: URL under name, Host merged into tags, no wrapping                 |
+| A156      | P3-3 Cloudflare DNS: one scoped token, snapshots, approval rollback             |
+| A157      | Restore into a chosen environment; prod ↔ staging with address change           |
+| A161      | Phase 4 order: PHP errors → scheduled updates → visual → reports → hosts        |
+| A159/A167 | P4-1 PHP error log: UlixOps mu-plugin + private log (no wp-config)              |
+| A168      | Private log as php-errors.php (exit header) for WP Engine / nginx               |
+| A169      | Super Admin second-click approves stuck bulk PHP logging request                |
+| A170      | readFileHead — fix "Remote output exceeds 96 bytes" on Switch logging on        |
+| A171      | Rich home Dashboard: ops/uptime/security charts + needs-attention               |
+| A172      | Super Admin can promote Admin→Super Admin in Users UI (2FA required)            |
+| A173      | Clearer restore prefix-check errors; dump grep accepts IF NOT EXISTS            |
+| A174      | Cross-env restore is a full clone both ways; target domain stays                |
+| A175      | New-device sign-in is notification-only (INFO, not an issue)                    |
+| A176      | Auto-close fixed issues + credit solver / owner                                 |
+| A177      | Dashboard charts for empty / text panels                                        |
+| A178      | Client Viewer: one `viewTag`, tag-scoped read-only fleet                        |
+| A179      | Site Files tab: SSH/SFTP browse + Admin create/edit/delete (full tree)          |
+| A180      | Files: fast ls listing + optional dedicated SFTP (FileZilla-style)              |
+| A181      | Files SFTP: soft auth errors + fill-from-site-SSH helper                        |
+| A182      | Files SFTP password auth (sealed vault; FileZilla-style)                        |
+| A183      | Files SFTP session pool (reuse sockets like FileZilla)                          |
+| A184      | Files SFTP: rethrow ECONNRESET so pool reconnects; cache SFTP channel           |
+| A185      | FileZilla-style Files connection (SFTP/FTP/FTPS; no site SSH fallback)          |
+| A186      | Per-site WP-CLI PHP path (`WP_CLI_PHP`) for hosts missing mysqli on default php |
+| A160      | P4-1b PHP error logging switch: safe on/off, leak probe, bulk approval          |
 
 Key files: `apps/web/src/app/(app)/sites/sites-page-client.tsx`, `page.tsx`, `apps/web/src/app/api/sites/list/route.ts`, `apps/web/src/proxy.ts`, `scripts/deploy-direct.sh`, Quick actions under `sites/site-quick-actions.tsx` + `api/sites/quick-action`.
 
 ## Standing owner prefs
 
 - **No GitHub**: never push or open PRs.
-- **The owner runs deploys.** Finish, run lint / format:check / typecheck / test, then tell them to run `DEPLOY_HOST=ulixops@18.218.128.255 sh scripts/deploy-direct.sh`. Never deploy yourself.
+- **The owner runs deploys.** Finish, run lint / format:check / typecheck / test, then tell them to run `DEPLOY_HOST=ulixops@3.19.16.101 sh scripts/deploy-direct.sh`. Never deploy yourself.
 - Build step by step without missing anything; proceed without asking unless a security rule blocks you.
 - Read-only access to live logs/DB over SSH is approved for diagnosing problems.
 - Don’t force-push / wipe GitHub history.
@@ -125,12 +128,18 @@ Key files: `apps/web/src/app/(app)/sites/sites-page-client.tsx`, `page.tsx`, `ap
 
 ## Suggested next for Claude
 
-### State at handover (2026-11-01, A171 rich dashboard)
+### State at handover (2026-11-17, A186 WP-CLI PHP path)
 
-- **Built, checks green, NOT deployed yet:** **A171** rich home Dashboard (ops/uptime/security charts + needs-attention), plus earlier A167–A170 PHP logging fixes. Owner runs `DEPLOY_HOST=ulixops@18.218.128.255 sh scripts/deploy-direct.sh`.
-- **Dashboard files:** `apps/web/src/app/(app)/page.tsx`, `apps/web/src/lib/dashboard.ts`, `apps/web/src/components/dashboard/{stat-card,charts}.tsx`.
-- **Numbering:** next free decision number **A184** (check DECISIONS.md first). A183 = Files SFTP session pool.
-- Checks at handover: web/api typecheck ✓.
+- **Deployed 2026-12-02 (`direct-20261202T160554Z`):** **A186** optional `SiteEnvironment.wpCliPhp` → runner resolves `which wp`, then `<php> <wpBin> …` (not `WP_CLI_PHP`; shebang phars ignore it). SWCP Palms already has `/usr/bin/php8.2` saved — redeploy, then Test connection (expect PHP 8.2.x) and Refresh inventory. Migration `20261117140000_wp_cli_php`.
+- **Built, NOT deployed yet (2026-12-10), owner decides when:** **A199/A200/A201** Phase 5.1 company workspaces + isolation 5.2 Owner role + per-company settings, 5.3 companies console + invite-only registration + hard site limit + suspend (A202), 5.4 public home page with pricing; the dashboard moved to /dashboard (A203), 5.5 Stripe billing with webhook, 7-day grace then read-only (A204, migration `20261210110000_billing`; billing stays off until the Stripe key and four env values are set), and 5.6 per-company runner limit (A205: 2 jobs per company, runner concurrency default now 4) (5 new migrations; existing data becomes the Ulix Digital company, so the live hub works as before; the IP allowlist is now enforced by the API for Ulix users instead of the web proxy). Phase 5.7 go-live steps written in docs/DEPLOY.md (A206); Phase 5 is complete locally but **not deployed**, and how companies get past Cloudflare Access is still the owner's decision.
+- **Built, NOT deployed yet (2026-12-09), owner decides when:** **A198** Next.js 16.4.6 security update.
+- **Built, checks green, NOT deployed yet (2026-12-09):** **A197** local copy of live data: `scripts/pull-live-data.sh` + `scripts/dev-live.sh`, `DEV_SKIP_2FA` / `SCHEDULERS_ENABLED` (dev only, refused on live). Deploying changes nothing on live (both default off/on).
+- **Deployed 2026-12-04 (`direct-20261204T141135Z`):** **A196** 100 s deadline on pooled Files SFTP ops (`apps/runner/src/files-pool.ts`), so a host that drops the socket can't hold runner slots.
+- **Deployed 2026-12-02 (`direct-20261202T160554Z`):** report PDF download 404 fix. Partial-month reports ("1 Dec 2026 – 2 Dec 2026") put an en dash in the Content-Disposition filename; Node threw `TypeError` (ERR_INVALID_CHAR) and the web proxy turned it into 404. Filename now built by `reportPdfFilename` in `apps/api/src/reports/pdf.ts` (ASCII slug), with tests. No migration.
+- **Also undeployed if still pending:** A185 FileZilla-style Files connection (+ A184 SFTP reset).
+- Owner runs `DEPLOY_HOST=ulixops@3.19.16.101 sh scripts/deploy-direct.sh` (Prisma migrate on deploy), then edit **Palms Trading** → WP-CLI PHP path = `/usr/bin/php8.2` → Refresh inventory.
+- **SWCP (Nick):** SSH/SFTP stay on, no upload limits; 4 CPU / 16 GB / 300 GB Debian 11 (OS updates when owner OK); nightly backups 60d onsite / 6mo weekly offsite — keep ≤1 plugin-generated backup on-server.
+- **Numbering:** next free decision number **A208** (check DECISIONS.md first).
 
 ### P4-2 Scheduled updates: what was built (A162)
 

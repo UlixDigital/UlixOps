@@ -1,4 +1,4 @@
-import type { SessionSummary, UserSummary } from "@ulixops/shared";
+import { Permission, type SessionSummary, type UserSummary } from "@ulixops/shared";
 import { POLICY } from "../auth/policy";
 import type { Db } from "../db";
 import type { Prisma, Session, User } from "../generated/prisma/client";
@@ -40,6 +40,8 @@ export function toUserSummary(user: User, activeSessions: number): UserSummary {
     lastLoginAt: user.lastLoginAt?.toISOString() ?? null,
     createdAt: user.createdAt.toISOString(),
     activeSessions,
+    blockedPermissions: Permission.array().catch([]).parse(user.blockedPermissions),
+    avatarVersion: user.avatarVersion,
   };
 }
 

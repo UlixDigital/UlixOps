@@ -20,7 +20,6 @@ describe("runner loadEnv", () => {
         ...VAULT,
         REDIS_URL: "redis://:pw@redis:6379",
         DATABASE_URL: "postgres://x",
-        SNAPSHOT_ENCRYPTION_KEY: "ab".repeat(32),
       }),
     ).toEqual({
       ...VAULT,
@@ -29,10 +28,10 @@ describe("runner loadEnv", () => {
       INFISICAL_URL: "http://infisical:8080",
       INFISICAL_ENVIRONMENT: "prod",
       INFISICAL_SECRET_PATH: "/ssh-keys",
-      SNAPSHOT_STORE_DIR: "/data/snapshots",
-      SNAPSHOT_ENCRYPTION_KEY: "ab".repeat(32),
       PLUGIN_STORE_DIR: "/data/plugins",
       SCAN_WORK_DIR: "/scan-work",
+      VISUAL_WORK_DIR: "/visual-work",
+      VISUAL_STORE_DIR: "/data/visual",
     });
   });
 

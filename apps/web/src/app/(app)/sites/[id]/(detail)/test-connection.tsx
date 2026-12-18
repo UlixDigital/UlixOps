@@ -7,7 +7,7 @@ import { FormPendingOverlay, PendingSubmit } from "@/components/pending-ui";
 import { type TestState, testConnectionAction } from "../../actions";
 
 const STEP_LABELS = {
-  vault: "SSH key from the vault",
+  vault: "Credential from the vault",
   ssh: "SSH connection",
   "wp-cli": "WP-CLI",
   wordpress: "WordPress",

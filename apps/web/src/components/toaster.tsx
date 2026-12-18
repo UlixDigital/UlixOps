@@ -2,11 +2,14 @@
 import { CheckCircle2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
+// The cookie is "<nonce>|<text>"; the nonce only makes repeated texts distinct.
+const text = (m: string | null) => (m === null ? null : m.slice(m.indexOf("|") + 1));
+
 /** Shows the one-off message a Server Action left behind, then clears it. */
 export function Toaster({ message }: { message: string | null }) {
-  const [visible, setVisible] = useState<string | null>(message);
+  const [visible, setVisible] = useState<string | null>(text(message));
   useEffect(() => {
-    setVisible(message);
+    setVisible(text(message));
     if (!message) return;
     document.cookie = "ulx_flash=; path=/; max-age=0; samesite=strict; secure";
     const timer = setTimeout(() => setVisible(null), 4000);

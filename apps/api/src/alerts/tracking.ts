@@ -1,5 +1,6 @@
 // Super Admin alert follow-up report and fix verification (A158).
 import {
+  LinkJiraRequest,
   AlertEventType,
   type AlertDetail,
   type AlertResolution,
@@ -20,6 +21,7 @@ import type { Db } from "../db";
 import type { Alert } from "../generated/prisma/client";
 import { authorize, clientIpOf, sessionOf } from "../http/guard";
 import { verifyAlert } from "./followup";
+import { type AlertJiraService, jiraViewOf } from "./jira";
 import { accuracyOf, claimsFrom, dailySeries, funnel, median, memberStats } from "./metrics";
 
 const DAY = 86_400_000;
@@ -28,6 +30,8 @@ const SEVERITY_ORDER: Record<string, number> = { critical: 0, warning: 1, info: 
 export interface TrackingDeps {
   db: Db;
   now: () => Date;
+  /** Jira tickets of alerts (A231); absent = no runner. */
+  jira?: AlertJiraService;
 }
 
 async function nameMap(db: Db, ids: Iterable<string>) {
@@ -40,7 +44,11 @@ async function nameMap(db: Db, ids: Iterable<string>) {
   return new Map(users.map((u) => [u.id, u.name || u.email]));
 }
 
-async function rowsFor(db: Db, alerts: Alert[]): Promise<AlertRow[]> {
+async function rowsFor(
+  db: Db,
+  alerts: Alert[],
+  jiraBaseUrl: string | null = null,
+): Promise<AlertRow[]> {
   if (alerts.length === 0) return [];
   const ids = alerts.map((a) => a.id);
   const [sites, recipients, seen, names] = await Promise.all([
@@ -81,19 +89,23 @@ async function rowsFor(db: Db, alerts: Alert[]): Promise<AlertRow[]> {
     resolvedAt: a.resolvedAt?.toISOString() ?? null,
     closedAt: a.closedAt?.toISOString() ?? null,
     reopenCount: a.reopenCount,
+    jira: jiraViewOf(a, jiraBaseUrl),
   }));
 }
 
+/** Alert tracking for one company (A199): its alerts and its members only. */
 export async function trackingReport(
   db: Db,
+  orgId: string,
   days: number,
   now: Date,
+  jiraBaseUrl: string | null = null,
 ): Promise<AlertTrackingReport> {
   const from = new Date(now.getTime() - days * DAY);
   const [period, openNow] = await Promise.all([
-    db.alert.findMany({ where: { firstRaisedAt: { gte: from } } }),
+    db.alert.findMany({ where: { orgId, firstRaisedAt: { gte: from } } }),
     db.alert.findMany({
-      where: { status: { in: ["OPEN", "ACKNOWLEDGED", "RESOLVED"] } },
+      where: { orgId, status: { in: ["OPEN", "ACKNOWLEDGED", "RESOLVED"] } },
       orderBy: { firstRaisedAt: "asc" },
     }),
   ]);
@@ -110,7 +122,10 @@ export async function trackingReport(
       },
       select: { alertId: true, type: true, userId: true, subjectUserId: true, createdAt: true },
     }),
-    db.user.findMany({ select: { id: true, name: true, email: true, role: true } }),
+    db.user.findMany({
+      where: { orgId },
+      select: { id: true, name: true, email: true, role: true },
+    }),
   ]);
   const metricAlerts = period.map((a) => ({ ...a, status: a.status as AlertStatus }));
   const claims = claimsFrom(metricAlerts, events);
@@ -134,7 +149,7 @@ export async function trackingReport(
     );
   const awaiting = openNow.filter((a) => a.status === "RESOLVED");
   const recent = await db.alert.findMany({
-    where: { actionable: true, closedAt: { gte: from } },
+    where: { orgId, actionable: true, closedAt: { gte: from } },
     orderBy: { closedAt: "desc" },
     take: 50,
   });
@@ -175,15 +190,22 @@ export async function trackingReport(
       claims,
     }),
     // Fixes waiting for a check come first: they need a Super Admin's eye.
-    open: await rowsFor(db, [...awaiting, ...open].slice(0, 100)),
-    recent: await rowsFor(db, recent),
+    open: await rowsFor(db, [...awaiting, ...open].slice(0, 100), jiraBaseUrl),
+    recent: await rowsFor(db, recent, jiraBaseUrl),
   };
 }
 
-export async function alertDetail(db: Db, id: string, now: Date): Promise<AlertDetail | null> {
-  const alert = await db.alert.findUnique({ where: { id } });
+/** One alert of this company (A199): another company's alert is not found. */
+export async function alertDetail(
+  db: Db,
+  org: { id: string; isPlatform: boolean },
+  id: string,
+  now: Date,
+  jira: { baseUrl: string | null; available: boolean } = { baseUrl: null, available: false },
+): Promise<AlertDetail | null> {
+  const alert = await db.alert.findFirst({ where: { id, orgId: org.id } });
   if (!alert) return null;
-  const [row] = await rowsFor(db, [alert]);
+  const [row] = await rowsFor(db, [alert], jira.baseUrl);
   if (!row) return null;
   const [notifications, events] = await Promise.all([
     db.notification.findMany({ where: { alertId: id }, orderBy: { createdAt: "asc" } }),
@@ -194,6 +216,8 @@ export async function alertDetail(db: Db, id: string, now: Date): Promise<AlertD
   const people = [alert.ownerId, alert.resolvedById].filter((v): v is string => !!v);
   const evidence = await db.auditLog.findMany({
     where: {
+      // Pre-company audit rows (orgId null) all belong to the platform org.
+      AND: [org.isPlatform ? { OR: [{ orgId: org.id }, { orgId: null }] } : { orgId: org.id }],
       createdAt: { gte: alert.firstRaisedAt, lte: until },
       NOT: [{ action: { startsWith: "alert." } }, { action: "rbac.denied" }],
       OR: [
@@ -224,6 +248,9 @@ export async function alertDetail(db: Db, id: string, now: Date): Promise<AlertD
   };
 
   return {
+    jiraAvailable: jira.available,
+    jiraComments: [],
+    jiraSuggestions: [],
     alert: {
       ...row,
       body: alert.body,
@@ -285,15 +312,65 @@ export function trackingRouter(deps: TrackingDeps): Router {
       res.status(400).json({ error: "bad_request" });
       return;
     }
-    res.json(await trackingReport(db, days.data, now()));
+    res.json(
+      await trackingReport(
+        db,
+        sessionOf(req).user.orgId,
+        days.data,
+        now(),
+        (await deps.jira?.baseUrl()) ?? null,
+      ),
+    );
   });
 
   router.get("/:id", async (req, res) => {
     const id = RecordId.safeParse(req.params.id);
-    const detail = id.success ? await alertDetail(db, id.data, now()) : null;
+    const org = sessionOf(req).org;
+    // Opening an alert reads its Jira task first when the last read is over a minute old, so a
+    // change made in Jira shows at once instead of after the next poll. Best effort, 6 s at most.
+    if (id.success && deps.jira) {
+      const row = await db.alert.findFirst({
+        where: { id: id.data, orgId: org.id },
+        select: { jiraKey: true, jiraSyncedAt: true, status: true },
+      });
+      const stale = !row?.jiraSyncedAt || now().getTime() - row.jiraSyncedAt.getTime() > 60_000;
+      if (row?.jiraKey && stale && row.status !== "VERIFIED" && row.status !== "AUTO_CLEARED") {
+        await Promise.race([
+          deps.jira.refresh(id.data, org.id).catch(() => undefined),
+          new Promise((resolve) => setTimeout(resolve, 6_000)),
+        ]);
+      }
+    }
+    const detail = id.success
+      ? await alertDetail(db, org, id.data, now(), {
+          baseUrl: (await deps.jira?.baseUrl()) ?? null,
+          available: deps.jira ? await deps.jira.available(org.id) : false,
+        })
+      : null;
     if (!detail) {
       res.status(404).json({ error: "not_found" });
       return;
+    }
+    if (!detail.alert.jira) {
+      const same = await db.alert.findMany({
+        where: {
+          orgId: org.id,
+          title: detail.alert.title,
+          jiraKey: { not: null },
+          id: { not: detail.alert.id },
+        },
+        select: { jiraKey: true },
+        distinct: ["jiraKey"],
+        take: 5,
+      });
+      detail.jiraSuggestions = same.flatMap((a) => (a.jiraKey ? [a.jiraKey] : []));
+    }
+    // The comments on the Jira task (read live, best effort): what people said there.
+    if (detail.alert.jira && deps.jira) {
+      detail.jiraComments = await Promise.race([
+        deps.jira.comments(detail.alert.id, org.id),
+        new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 6_000)),
+      ]);
     }
     res.json(detail);
   });
@@ -321,6 +398,97 @@ export function trackingRouter(deps: TrackingDeps): Router {
     );
     if (!result.ok) {
       res.status(result.error === "not_found" ? 404 : 409).json({ error: result.error });
+      return;
+    }
+    if (body.data.outcome === "CONFIRMED" || body.data.outcome === "REJECTED") {
+      const verdict = body.data.outcome === "CONFIRMED" ? "confirmed the fix" : "rejected the fix";
+      void deps.jira
+        ?.comment(id.data, `UlixOps: a Super Admin ${verdict}. ${body.data.note}`, {
+          id: user.id,
+          orgId: user.orgId,
+          ip: clientIpOf(req),
+        })
+        .catch(() => undefined);
+    }
+    res.json({ ok: true });
+  });
+
+  /** Opens the alert's Jira task if it has none (never a second one). */
+  router.post("/:id/jira", async (req, res) => {
+    const id = RecordId.safeParse(req.params.id);
+    if (!id.success || !deps.jira) {
+      res.status(id.success ? 404 : 400).json({ error: id.success ? "not_found" : "bad_request" });
+      return;
+    }
+    const { user } = sessionOf(req);
+    const result = await deps.jira.ensureTicket(id.data, {
+      orgId: user.orgId,
+      actor: { id: user.id, orgId: user.orgId, ip: clientIpOf(req) },
+    });
+    if (!result.ok) {
+      const error = {
+        not_found: "not_found",
+        not_available: "jira_not_available",
+        not_actionable: "alert_state",
+        busy: "jira_busy",
+        jira_failed: "jira_failed",
+      } as const;
+      res
+        .status(result.error === "not_found" ? 404 : result.error === "jira_failed" ? 502 : 409)
+        .json({ error: error[result.error] });
+      return;
+    }
+    res.json({
+      ok: true,
+      key: result.key,
+      created: result.created,
+      assign: result.assign,
+      assigneeName: result.assigneeName,
+    });
+  });
+
+  /** Links a task that already exists in Jira to this alert. */
+  router.post("/:id/jira/link", async (req, res) => {
+    const id = RecordId.safeParse(req.params.id);
+    const body = LinkJiraRequest.safeParse(req.body);
+    if (!id.success || !body.success || !deps.jira) {
+      res.status(400).json({ error: "bad_request" });
+      return;
+    }
+    const { user } = sessionOf(req);
+    const result = await deps.jira.linkTicket(id.data, body.data.key, {
+      id: user.id,
+      orgId: user.orgId,
+      ip: clientIpOf(req),
+    });
+    if (!result.ok) {
+      const error = {
+        not_found: "not_found",
+        not_available: "jira_not_available",
+        has_ticket: "jira_has_ticket",
+        no_such_task: "jira_no_such_task",
+        jira_failed: "jira_failed",
+      } as const;
+      res
+        .status(result.error === "not_found" ? 404 : result.error === "jira_failed" ? 502 : 409)
+        .json({ error: error[result.error] });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  /** Reads the task from Jira right now instead of waiting for the next poll. */
+  router.post("/:id/jira/refresh", async (req, res) => {
+    const id = RecordId.safeParse(req.params.id);
+    if (!id.success || !deps.jira) {
+      res.status(id.success ? 404 : 400).json({ error: id.success ? "not_found" : "bad_request" });
+      return;
+    }
+    const outcome = await deps.jira.refresh(id.data, sessionOf(req).user.orgId);
+    if (outcome !== "ok") {
+      res
+        .status(outcome === "not_found" ? 404 : 502)
+        .json({ error: outcome === "not_found" ? "not_found" : "jira_failed" });
       return;
     }
     res.json({ ok: true });

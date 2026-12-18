@@ -26,7 +26,7 @@ export function BackupScheduleForm({ value }: { value: BackupSchedule }) {
   const [hour, setHour] = useState(value.startHourUtc);
   return (
     <ActionForm action={saveBackupScheduleAction} submitLabel="Save schedule">
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid items-start gap-4 sm:grid-cols-2">
         <label className="flex items-start gap-2 text-sm sm:col-span-2">
           <input
             type="checkbox"
@@ -43,7 +43,7 @@ export function BackupScheduleForm({ value }: { value: BackupSchedule }) {
             </span>
           </span>
         </label>
-        <div className="grid gap-1.5">
+        <div className="grid content-start gap-1.5">
           <Label htmlFor="dayOfWeek">Day</Label>
           <Select
             id="dayOfWeek"
@@ -58,7 +58,7 @@ export function BackupScheduleForm({ value }: { value: BackupSchedule }) {
             ))}
           </Select>
         </div>
-        <div className="grid gap-1.5">
+        <div className="grid content-start gap-1.5">
           <Label htmlFor="startHourUtc">Start at (UTC)</Label>
           <Select
             id="startHourUtc"
@@ -76,7 +76,7 @@ export function BackupScheduleForm({ value }: { value: BackupSchedule }) {
             <LocalStart day={day} hour={hour} />
           </p>
         </div>
-        <div className="grid gap-1.5">
+        <div className="grid content-start gap-1.5">
           <Label htmlFor="windowHours">Start new backups for</Label>
           <Select id="windowHours" name="windowHours" defaultValue={value.windowHours}>
             {[4, 6, 8, 12, 24].map((h) => (
